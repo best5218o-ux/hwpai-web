@@ -390,23 +390,21 @@ def _hml_version_fix(src: str, head4k: bytes):
     return tmp, f"HWPML {ver} 문서를 2.9 표기로 바꿔 변환했습니다(내용은 그대로)"
 
 def _salvage_v3(src: str):
-    """끊긴 HWP 3.0 문서를 읽히는 데까지 잘라 임시 파일로 만든다. (경로 또는 None, 알림 또는 None)"""
+    """끊긴 HWP 3.0 문서를 읽히는 데까지 다시 짜 임시 파일로 만든다. (경로 또는 None, 알림 또는 None)
+    C132: 압축 본문이 끝맺음 없이 끊긴 파일(내려받다 잘림)·글꼴 표에서 끊긴 파일도 실패로 두지 않고,
+    읽힌 데까지 변환해 「확인 필요」로 남긴다(알림에 끊긴 바이트 수·읽힌 문단 수)."""
     try:
-        with open(src, "rb") as f:
-            if not f.read(23).startswith(b"HWP Document File V3"):
-                return None, None
-        from ..hwp3 import upconvert_v2, salvage_note
-        cut = salvage_note(src)
-        if not cut:
+        from ..hwp3 import salvage_v3
+        data, note, _info = salvage_v3(src)
+        if not data:
             return None, None
-        data = upconvert_v2(src)
     except Exception:
         return None, None
     import tempfile
     fd, tmp = tempfile.mkstemp(prefix="hwpai_v3_", suffix=".hwp")
     with os.fdopen(fd, "wb") as f:
         f.write(data)
-    return tmp, "원본 문서가 중간에 끊겨 있어 온전히 읽히는 문단까지만 변환했습니다"
+    return tmp, note
 
 
 def _retry_without_empty_script(eng, src, dst, timeout, password):

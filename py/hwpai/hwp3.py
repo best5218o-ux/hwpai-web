@@ -1157,8 +1157,25 @@ def salvage_note(path: str):
     if data.startswith(V1_PREFIX):
         return None
     ver, info, body, _start = _open_old(data)
-    blocks, _r, st, _p = _walk_old(ver, info, body)
-    return (len(blocks), st.get("cut_error")) if st.get("cut") is not None else None
+    try:
+        blocks, _r, st, _p = _walk_old(ver, info, body)
+    except Hwp3Error as e:
+        return (0, str(e))
+    if st.get("cut") is not None:
+        return (len(blocks), st.get("cut_error"))
+    if info[124] and _inflate_truncated(data[_start:]):
+        return (len(blocks), "본문 압축 자료가 끝나기 전에 끊김")
+    return None
+
+
+def _inflate_truncated(raw: bytes) -> bool:
+    """압축 본문이 끝맺음 없이 끊겼는가(내려받다 잘린 파일 등)."""
+    d = zlib.decompressobj(-15)
+    try:
+        d.decompress(raw)
+    except zlib.error:
+        return False
+    return not d.eof
 
 
 def _inflate_all(raw: bytes) -> bytes:
@@ -1185,6 +1202,85 @@ def _inflate_all(raw: bytes) -> bytes:
     return b"".join(out)
 
 
+def _old_head_end(ver: int, body: bytes) -> int:
+    """글꼴·스타일 표가 끝나는 자리. 다 남아 있지 않으면 Hwp3Error."""
+    nlang, cs = (5, 25) if ver == 200 else (7, CSHAPE)
+    r = _R(body)
+    for _ in range(nlang):
+        n = r.u16()
+        if n > 4096:
+            raise Hwp3Error("글꼴 목록이 올바르지 않습니다")
+        r.skip(n * 40)
+    nsty = r.u16()
+    if nsty > 4096:
+        raise Hwp3Error("스타일 목록이 올바르지 않습니다")
+    r.skip(nsty * (20 + cs + PSHAPE))
+    return r.p
+
+
+_EMPTY_PARA = b"\0" + struct.pack("<HH", 1, 0) + b"\0\0" + b"\0" * 4 + b"\0" + _V3_CS + _V3_PS + struct.pack("<H", 13)
+_END_PARA = b"\0" + struct.pack("<HH", 0, 0) + b"\0\0" + b"\0" * 4 + b"\0" + b"\0" * CSHAPE
+
+
+def salvage_v3(path: str):
+    """끊긴 HWP 3.0 문서를 엔진이 읽을 수 있게 다시 짠다(원본은 그대로).
+    돌려주는 값: (3.0 바이트, 알림, 정보) — 온전한 문서면 (None, None, None).
+    - 문단 중간에서 끊김: 마지막으로 온전히 읽힌 문단까지 + 문단 목록 끝 표지
+    - 문단은 다 있고 뒤 내장 자료(그림 등)에서 끊김: 문단 전부 + 온전한 꼬리표만
+    - 글꼴·스타일 표에서 끊김 또는 첫 문단부터 끊김: 문서 정보·요약 + (남은 글꼴·스타일 또는 기본값) + 빈 문단 하나"""
+    with open(path, "rb") as f:
+        data = f.read()
+    if not data.startswith(SIGNATURES[0]):
+        return None, None, None
+    ver, info, body, start = _open_old(data)
+    trunc = bool(info[124]) and _inflate_truncated(data[start:])
+    stage, blocks, cut, r, nread = "para", [], None, None, 0
+    try:
+        blocks, r, st, _p = _walk_old(ver, info, body)
+        cut = st.get("cut")
+        nread = st.get("cut_paras", 0) if cut is not None else len(blocks)
+    except Hwp3Error:
+        stage = "head"
+    if stage == "para" and cut is None and not trunc:
+        return None, None, None
+    if stage == "head":
+        try:
+            hend = _old_head_end(ver, body)
+            head_body = body[:hend]
+        except Hwp3Error:
+            font = struct.pack("<H", 1) + bytes.fromhex("a177b9a1").ljust(40, b"\0")           # 명조
+            head_body = font * 7 + struct.pack("<H", 1) + bytes.fromhex("a461c8778b69").ljust(20, b"\0") + _V3_CS + _V3_PS
+            stage = "font"
+        new_body = head_body + _EMPTY_PARA + _END_PARA + b"\0" * 8
+    elif cut is not None and not blocks:
+        new_body = body[:_old_head_end(ver, body)] + _EMPTY_PARA + _END_PARA + b"\0" * 8
+        stage = "first"
+    elif cut is not None:
+        new_body = body[:cut] + _END_PARA + b"\0" * 8
+    else:                                              # 문단은 다 있고 그 뒤 꼬리표에서 끊김: 온전한 꼬리표만
+        tail, q = [], r.p
+        while q + 8 <= len(body):
+            tag, size = struct.unpack_from("<II", body, q)
+            if tag in (0, 0x80000000) or q + 8 + size > len(body):
+                break
+            tail.append(body[q:q + 8 + size]); q += 8 + size
+        new_body = body[:r.p] + b"".join(tail) + b"\0" * 8
+        stage = "tail"
+    head = bytearray(data[:start])
+    head[ID_LEN + 124] = 0                             # 압축 없음
+    size = len(data)
+    where = "본문 압축 자료가 끝나기 전" if trunc else "문단 자료 중간"
+    if stage == "tail":
+        note = f"원본이 {size:,}바이트에서 끊겨 있습니다({where}) — 문단 {nread}개는 모두 읽혔고, 끊긴 뒤쪽 내장 자료(그림 등)는 옮기지 못했습니다"
+    elif stage in ("head", "font", "first"):
+        why = {"font": "글꼴 표", "head": "스타일 표", "first": "첫 문단"}[stage]
+        note = (f"원본이 {size:,}바이트에서 끊겨 있습니다({where}, {why}에서 끊김) — 읽힌 문단 0개: 본문이 남아 있지 않아 "
+                f"문서 정보·요약{'·글꼴·스타일' if stage == 'first' else ''}만 옮긴 빈 문서입니다")
+    else:
+        note = f"원본이 {size:,}바이트에서 끊겨 있습니다({where}) — 온전히 읽힌 문단 {nread}개까지만 변환했습니다"
+    return bytes(head) + new_body, note, {"stage": stage, "paras": nread, "bytes": size, "stream_truncated": trunc}
+
+
 def read_hwp3(path: str, autonum_mark: bool = False, visible: bool = False) -> Document:
     from .hwp5 import EncryptedDocument
     with open(path, "rb") as f:
@@ -1200,11 +1296,20 @@ def read_hwp3(path: str, autonum_mark: bool = False, visible: bool = False) -> D
     summary = data[ID_LEN + INFO_LEN:ID_LEN + INFO_LEN + SUMMARY_LEN]
     title = hstr(summary[:112])
     warnings: list = []
-    blocks, r, st, p = _walk_old(ver, info, body, autonum_mark, visible)
+    trunc = bool(compressed) and _inflate_truncated(data[start:])
+    try:
+        blocks, r, st, p = _walk_old(ver, info, body, autonum_mark, visible)
+    except Hwp3Error as e:                             # 글꼴·스타일 표에서 끊김 — 본문이 없다
+        if ver != 300:
+            raise
+        blocks, r, st = [], _R(b""), {"cut": 0, "cut_error": str(e), "cut_paras": 0}
     if st.get("cut") is not None:
-        if not blocks:
+        if not blocks and ver != 300:
             raise Hwp3Error(f"문서가 첫 문단부터 끊겨 있습니다({st.get('cut_error')})")
-        warnings.append(f"원본 문서가 중간에 끊겨 있습니다 — 읽힌 데까지만 대조함({st.get('cut_error')})")
+        warnings.append(f"원본이 {len(data):,}바이트에서 끊겨 있습니다({'본문 압축 자료가 끝나기 전' if trunc else '문단 자료 중간'}) — "
+                        f"온전히 읽힌 문단 {st.get('cut_paras', len(blocks))}개까지만 대조함(확인 필요)")
+    elif trunc:
+        warnings.append(f"원본이 {len(data):,}바이트에서 끊겨 있습니다(본문 압축 자료가 끝나기 전) — 문단은 모두 읽혔고 뒤쪽 내장 자료(그림 등)는 대조하지 못함(확인 필요)")
     images: dict = {}
     try:                                               # 꼬리표: 1 = 내장 그림(이름 16 + 종류 16 + 자료)
         while ver == 300 and r.p + 8 <= len(r.b):     # 2.x 에는 꼬리표가 없다(문단 목록 뒤 남는 바이트는 읽지 않는다)
