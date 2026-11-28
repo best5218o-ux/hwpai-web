@@ -180,12 +180,13 @@ class Layout:
                 inner = self.arg(lvl + 1)
                 a = Box(a.w + inner.w + self.sP(lvl) / 9, a.top, a.bot, a.kind, a.ital)
                 break
-            if nx is None or nx in KW or not re.fullmatch(r'[A-Za-z0-9]+|[~()\[\]]', nx):
+            if nx is None or nx in KW or nx in (' ', '{', '}', '^', '_', '&', '#', '`'):  # 기호도 딸린다(탐침 σ^2~=~{x} 3663)
                 break
             b = self.atom(lvl, False)
             if b is None: break
             absorbed = True
-            a = Box(a.w + b.w, a.top, a.bot, a.kind, a.ital)
+            sp = 11 / 36 * self.sP(lvl) if b.kind == 'rel' else (2 / 9 * self.sP(lvl) if b.kind == 'bin' else 0)
+            a = Box(a.w + b.w + sp, a.top, a.bot, a.kind, a.ital)
         return a
     def atom(self, lvl, roman):
         self.skipsp()
@@ -203,6 +204,11 @@ class Layout:
             if items and glued: items[0].pre_sp = False; items[0].glued = True
             b = self.row(items, lvl); b.w += self.pad
             if not items: b.kind = 'empty'
+            else:
+                b.stack = 'rmbox'
+                if (len(items) >= 3 and items[0].kind == 'rel' and items[1].stack == 'tilde' and not items[1].post_sp
+                        and items[2].stack in ('group', 'tallgroup')):
+                    b.stack = 'rm_eqgroup'
             return b
         if t in ('sqrt', 'SQRT'):
             self.skipsp(); brace = self.peek() == '{'
@@ -299,6 +305,8 @@ class Layout:
                 elif left and right: w += 2 / 9 * self.P
                 elif left or right: w += self.P / 9  # 탐침 x- 1851, -x 1851
             if it.kind == 'punct' and k + 1 < n: w += self.P / 12
+            if it.stack in ('rmbox', 'rm_eqgroup') and k > 0: w -= self.P / 18  # 앞에 무엇이 있는 rm 묶음(탐침 x~rm x 2059)
+            if it.stack == 'rm_eqgroup' and not (k > 0 and items[k - 1].scr): w += self.P / 18  # rm =~{…}(탐침 rm =~{x} 3034, x rm =~{x} 3501)
             if it.stack in ('group', 'tallgroup') and k + 1 < n: w += self.P / 9  # 탐침 {x}y 1634
             if it.kind == 'amp':
                 if k + 1 >= n: w -= it.w
