@@ -1433,7 +1433,9 @@ def _fix_old_format(src, dst):
             tag = setattr_(tag, "numberingType", "PICTURE")
         elif name == "rect":
             tag = setattr_(tag, "numberingType", "TABLE")
-        if name in ("tbl", "pic") and 'textWrap="SQUARE"' in tag:
+        # 어울림(SQUARE)이면 개체 종류와 관계없이 LARGEST_ONLY — 한글 2024 정답지 표·그림 32/32, 행정망 3.0 실물 그리기 상자(hp:rect) 5/5(C122).
+        # 종전엔 표·그림만 바꿔 어울림 그리기 상자가 BOTH_SIDES 로 남았다(글 흐름이 양쪽으로 갈라져 줄·쪽 나눔이 달라짐).
+        if 'textWrap="SQUARE"' in tag and name != "container":
             tag = setattr_(tag, "textFlow", "LARGEST_ONLY")
         if name == "ellipse":
             for a, v in (("intervalDirty", "0"), ("hasArcPr", "0"), ("arcType", "NORMAL")):
@@ -2187,6 +2189,10 @@ def _apply_all(src, dst):
         n = _fix_old_format(src, dst)
         if n:
             notes.append(f"옛 형식 문서의 개체 속성·날짜·메일머지 필드 {n}곳을 한글 2024 가 여는 꼴로 맞춤(C123)")
+    if os.environ.get("HWPAI_HMLADDR", "1") == "1":
+        n = _fix_hml_cell_addr(src, dst)
+        if n:
+            notes.append(f"HML 표 칸 {n}개의 주소를 원본 그대로(빈 행·열 번호 포함) 되돌려 한글 2024 저장본과 같게 함(C124)")
     n = _restore_extensionless_images(src, dst)
     if n:
         notes.append(f"확장자 없는 그림 {n}개를 원본 BinData 에서 복원해 넣음(C86)")
@@ -2303,3 +2309,137 @@ def _apply_all(src, dst):
     if n:
         notes.append(f"압축하면 오히려 커지는 그림 {n}개를 저장 방식으로 다시 써 zip 구조 오류를 없앰(C96)")
     return notes
+
+
+# ---------------------------------------------------------------- HML 칸 주소 (C124)
+def _hml_tables(src):
+    """HML 원본의 표마다 칸 주소 [(행, 열, 행 범위, 열 범위)] — 문서 차례. HML 이 아니면 None."""
+    from . import hml as H
+    if not H.is_hml(src):
+        return None
+    import re
+    from xml.etree import ElementTree as ET
+    with open(src, "rb") as f:
+        data = f.read()
+    from .hml1 import is_hml1, to_hml29
+    if is_hml1(data[:4096]):
+        data, _lost = to_hml29(data)
+    data = H._strip_doctype(data)
+    m = re.match(rb'\s*(?:\xef\xbb\xbf)?\s*<\?xml[^>]*?encoding="([^"]+)"[^>]*\?>', data[:300])
+    if m and m.group(1).lower().startswith(b"utf-16") and b"\x00" not in data[:200]:
+        data = data[m.end():]
+    root = ET.fromstring(data)
+    tables = list(root.iter("TABLE"))
+    own = []
+    for t in tables:
+        inner = set()
+        for c2 in t.iter("TABLE"):
+            if c2 is not t:
+                inner.update(id(x) for x in c2.iter("CELL"))
+        own.append([(int(c.get("RowAddr", 0)), int(c.get("ColAddr", 0)), max(1, int(c.get("RowSpan", 1))), max(1, int(c.get("ColSpan", 1))))
+                    for c in t.iter("CELL") if id(c) not in inner and (c.get("RowAddr") is not None or c.get("ColAddr") is not None)])
+    return own
+
+
+def _axis_map(cells, ai, si):
+    """엔진(rhwp hml adapter hwpai_compact_unused_axes)과 같은 규칙으로 빈 번호를 접는 사상의 역(접힌 번호 → 원래 번호). 빈 번호가 없으면 None."""
+    end = max((c[ai] + c[si] for c in cells), default=0)
+    if end == 0 or end > 65535:
+        return None
+    used = [False] * end
+    for c in cells:
+        for i in range(c[ai], c[ai] + c[si]):
+            used[i] = True
+    if all(used):
+        return None
+    inv, nxt = {}, 0
+    for i, u in enumerate(used):
+        if u:
+            inv[nxt] = i
+            nxt += 1
+    return inv
+
+
+def _fix_hml_cell_addr(src, dst):
+    """C124: HML 표의 칸 주소에 빈 번호(어느 칸도 걸치지 않는 행·열)가 있으면, 엔진은 그 번호를 접어 표를 만든다(C113 — 빈 번호가
+    있으면 칸 격자를 만들 수 없음). 한글 2024 는 같은 원본을 열어 저장할 때 원래 주소를 그대로 둔다(행정망 HML 실물 4건: 행 0·2·3·4,
+    rowCnt 4). 접힌 주소로 저장하면 한글이 그 표를 다르게 배치해 원본보다 1~2쪽 적게 나왔다. 변환본에 원래 주소를 되돌려 적는다.
+    표 차례는 원본 HML 과 변환본 구역 XML 의 표를 직계 칸 수 차례로 맞춰 정한다. 고친 칸 수를 돌려준다."""
+    import re, difflib, zipfile
+    try:
+        T = _hml_tables(src)
+    except Exception:
+        return 0
+    if not T:
+        return 0
+    want = {}
+    for k, cells in enumerate(T):
+        if not cells:
+            continue
+        rm, cm = _axis_map(cells, 0, 2), _axis_map(cells, 1, 3)
+        if rm or cm:
+            want[k] = (rm or {}, cm or {})
+    if not want:
+        return 0
+    zin = zipfile.ZipFile(dst)
+    secs = sorted((n for n in zin.namelist() if re.fullmatch(r"Contents/section\d+\.xml", n)), key=lambda n: int(re.findall(r"\d+", n)[0]))
+    xs = {n: zin.read(n).decode("utf-8") for n in secs}
+    zin.close()
+    # 변환본 표 차례와 서명(직계 칸 수, 열 수)
+    tok = re.compile(r"<hp:tbl\b[^>]*>|</hp:tbl>|<hp:cellAddr\b[^>]*/>")
+    B = []          # (구역, 표 번호) 차례
+    sig_b = []
+    cells_b = {}    # 표 번호 → [(구역, 시작, 끝)]
+    for n in secs:
+        stack = []
+        for m in tok.finditer(xs[n]):
+            t = m.group(0)
+            if t.startswith("<hp:tbl"):
+                k = len(B)
+                B.append((n, k))
+                cc = re.search(r'colCnt="(\d+)"', t)
+                sig_b.append([0, int(cc.group(1)) if cc else 0])
+                cells_b[k] = []
+                stack.append(k)
+            elif t == "</hp:tbl>":
+                if stack:
+                    stack.pop()
+            elif stack:
+                k = stack[-1]
+                sig_b[k][0] += 1
+                cells_b[k].append((n, m.start(), m.end()))
+    sig_a = [len(c) for c in T]   # 서명 = 직계 칸 수(열 수는 선언값과 쓰인 열 수가 다를 수 있어 쓰지 않음)
+    sm = difflib.SequenceMatcher(None, sig_a, [x[0] for x in sig_b], autojunk=False)
+    pair = {}
+    for op, i1, i2, j1, j2 in sm.get_opcodes():
+        if op == "equal":
+            for d in range(i2 - i1):
+                pair[i1 + d] = j1 + d
+    edits = {n: [] for n in secs}
+    fixed = 0
+    for ka, (rm, cm) in want.items():
+        kb = pair.get(ka)
+        if kb is None:
+            continue
+        for (n, a, b) in cells_b[kb]:
+            tag = xs[n][a:b]
+            r = re.search(r'rowAddr="(\d+)"', tag); c = re.search(r'colAddr="(\d+)"', tag)
+            if not r or not c:
+                continue
+            nr = rm.get(int(r.group(1)), int(r.group(1))) if rm else int(r.group(1))
+            nc = cm.get(int(c.group(1)), int(c.group(1))) if cm else int(c.group(1))
+            if (nr, nc) != (int(r.group(1)), int(c.group(1))):
+                new = re.sub(r'rowAddr="\d+"', f'rowAddr="{nr}"', re.sub(r'colAddr="\d+"', f'colAddr="{nc}"', tag))
+                edits[n].append((a, b, new))
+                fixed += 1
+    if not fixed:
+        return 0
+    newx = {}
+    for n, lst in edits.items():
+        if lst:
+            x = xs[n]
+            for a, b, new in sorted(lst, reverse=True):
+                x = x[:a] + new + x[b:]
+            newx[n] = x
+    _rewrite_parts(dst, lambda n, x: newx.get(n, x), names_re=r"Contents/section\d+\.xml")
+    return fixed

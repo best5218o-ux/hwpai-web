@@ -47,9 +47,14 @@ _MARK = re.compile(r"\[\^미?\d+\]|\[표\d+ 참조\]|\[그림:[^\]]*\]")
 _AUTONUM = re.compile("\u2063(\\d*)\u2063")
 
 
+# C119: U+FFFE·U+FFFF 는 유니코드 비문자이고 XML 1.0 에 적을 수 없어 HWPX 에는 남을 수 없다(한컴 한글 저장본도 같음).
+# 원본 HWP 글에 섞여 있어도 「글」이 아니므로 비교에서 뺀다(행정망 5.x 1건: 칸 42개에 2자씩).
+_NONCHAR = str.maketrans("", "", "\ufffe\uffff")
+
+
 def norm(s: str) -> str:
     """비교용 글: 공백·본문 표지 제거, 자동 번호 표지는 지우고 숫자는 남긴다."""
-    return _WS.sub("", _MARK.sub("", (s or "").replace("\u2063", "").replace("\ufffd", "\u25a1")))   # C91: 읽을 수 없는 글자(U+FFFD)는 한컴 한글이 □ 로 저장한다
+    return _WS.sub("", _MARK.sub("", (s or "").translate(_NONCHAR).replace("\u2063", "").replace("\ufffd", "\u25a1")))   # C91: 읽을 수 없는 글자(U+FFFD)는 한컴 한글이 □ 로 저장한다
 
 
 def _num_free(s: str) -> str:
@@ -203,6 +208,18 @@ def _digests(data: bytes | None) -> set[str]:
 
 
 _CFB = bytes.fromhex("d0cf11e0a1b11ae1")
+
+
+def _looks_like_media(b: bytes | None) -> bool:
+    """그림·OLE·글꼴 등 BinData 로 흔한 형식의 머리인가. 아니면(그리고 압축도 풀리지 않았으면)
+    원본 안에서 이미 깨진 데이터다 — 한글도 그 그림을 그리지 못한다(00482: 압축 BinData 2개가
+    풀리지 않음 → 엔진이 빈 그림으로 냄, 원본 자체 손상)."""
+    if not b:
+        return False
+    h = b[:16]
+    return (h[:2] in (b"\xff\xd8", b"BM") or h[:4] in (b"\x89PNG", b"GIF8", b"II*\x00", b"MM\x00*", b"\xd7\xcd\xc6\x9a", b"RIFF", b"%PDF", b"wOFF", b"OTTO", b"\x00\x01\x00\x00")
+            or h[:8] == _CFB or b[4:12] == _CFB or h[:6] == b"\x01\x00\x09\x00\x00\x03" or b[40:44] == b" EMF"
+            or h[:4] == b"\x01\x00\x00\x00" and b[40:44] == b" EMF" or h[:5] == b"<?xml" or h[:4] == b"<svg" or h[:4] == b"PK\x03\x04")
 
 
 def _ole_print(data: bytes) -> str | None:
@@ -365,7 +382,7 @@ def _inventory_hwp5(path: str, visible: bool = False) -> dict | None:
             if flags & H.FLAG_DISTRIBUTE:
                 raw = H._decrypt_viewtext(raw)
             data = H._inflate(raw) if flags & H.FLAG_COMPRESSED else raw
-            recs = list(H.iter_records(data))
+            recs = H.section_records(data)
             n = len(recs)
             for i, (tag, lv, pl) in enumerate(recs):
                 if tag == 0x4C and len(pl) >= 4:   # SHAPE_COMPONENT — 결선 보완 3차(C3-2b) 종류별 개수
@@ -698,7 +715,7 @@ _SYM_CAT = ("Co", "So", "Cn", "Cs")
 
 def _nsym(s: str) -> int:
     """기호·사용자 정의 문자 수(loose 가 빼는 글자). 코드가 바뀌어도 개수는 같아야 한다."""
-    return sum(1 for c in (s or "") if c == "\ufffd" or unicodedata.category(c) in _SYM_CAT)
+    return sum(1 for c in (s or "").translate(_NONCHAR) if c == "\ufffd" or unicodedata.category(c) in _SYM_CAT)
 
 
 _DIGITS = re.compile(r"\d+")
@@ -895,8 +912,15 @@ def audit(original: str, converted: str, engine_report: dict | None = None, read
         A.score = None  # 원본 대조를 못 했으므로 점수를 매기지 않는다
         return A
 
-    if orig.warnings:
-        warn("ORIG_READ_WARN", f"원본 판독 경고 {len(orig.warnings)}건: {orig.warnings[0][:120]}")
+    # C127: 「가시 글:」 경고는 변경 추적 숨김 구간의 제어 문자·컨트롤을 가시 글에서 어떻게 다뤘는지 적은 기록이다(원본 판독 실패가
+    # 아님 — 표·그림·글은 다 읽었다). 가시 글 대조가 그대로 판정하므로 판정을 바꾸지 않는 참고로 둔다(행정망 실물 61MB 문서:
+    # 한글 저장본과 개체·표 칸 모두 같은데 이 기록만으로 WARN 이 났음). 그 밖의 판독 경고(문단 해석 실패 등)는 종전대로 경고.
+    _vis = [w for w in orig.warnings if str(w).startswith("가시 글:")]
+    _real = [w for w in orig.warnings if not str(w).startswith("가시 글:")]
+    if _vis:
+        A.details["visible_text_notes"] = sorted(collections.Counter(_vis).items())
+    if _real:
+        warn("ORIG_READ_WARN", f"원본 판독 경고 {len(_real)}건: {_real[0][:120]}")
 
     # ---- 바탕쪽(HML): 본문 판독 범위 밖이라 따로 견준다
     if so.get("format") == "hml":
@@ -1064,6 +1088,27 @@ def audit(original: str, converted: str, engine_report: dict | None = None, read
                  (f" — 짝 없는 원본 그림 예: {lost[0]}" if lost else ""))
     elif len(ib) > len(ia):
         warn("IMAGE_EXTRA", f"그림 개수 증가: 원본 {len(ia)} / 변환 {len(ib)}")
+    corrupt = []
+    if lost and orig is not None:
+        for nm in lost:
+            try:
+                b = orig.image_bytes(nm)
+            except Exception:
+                b = None
+            if b and not _looks_like_media(b):
+                corrupt.append(nm)
+    if corrupt:
+        lost = [nm for nm in lost if nm not in corrupt]
+        ck["images_orig_corrupt"] = len(corrupt)
+        A.details["images_orig_corrupt"] = corrupt[:30]
+        # 엔진이 알린 손실이 모두 「그림 내용 비움」이고 그 수가 원본 손상 그림 수 이하면, 같은 원인을 두 번 알리지 않는다
+        if engine_report and engine_report.get("count"):
+            ek = collections.Counter(x.get("kind") or x.get("code") or "?" for x in engine_report.get("losses", []))
+            if set(ek) == {"binaryContentEmptied"} and ek["binaryContentEmptied"] <= len(corrupt):
+                warns[:] = [w for w in warns if w["code"] != "ENGINE_LOSS"]
+                ck["engine_loss_explained"] = ek["binaryContentEmptied"]
+        warn("IMAGE_ORIG_CORRUPT", f"원본 안 그림 데이터 {len(corrupt)}개가 이미 손상(그림 형식 아님·압축 풀리지 않음) — "
+                                   f"한글도 그리지 못하는 그림, 변환본에서는 빈 그림 — 예: {corrupt[0]}")
     if lost:
         A.details["images_unmatched"] = lost[:30]
         if len(ib) >= len(ia):
@@ -1154,11 +1199,17 @@ def audit(original: str, converted: str, engine_report: dict | None = None, read
             vis_doc = vis_read(original)
             if norm(plain_text(vis_doc)) != norm(plain_text(orig)):
                 A2 = audit(original, converted, engine_report, read=vis_read, _nested=True)
-                A.visible_reference = {"verdict": A2.verdict, "score": None if A2.score is None else round(A2.score, 2),
-                                       "reasons": [r for r in A2.reasons if r["level"] == "FAIL"],
-                                       "raw_chars": len(norm(plain_text(orig))),
-                                       "visible_chars": len(norm(plain_text(vis_doc))),
-                                       "note": "변경 추적으로 숨겨진 글을 뺀 원본 기준. 공식 판정 아님. 한글 화면 대조로 확정."}
+                # C120: 공식 판정은 「가시 글」(변경 추적으로 숨겨진 글을 뺀 원본) 기준이다. 근거(2026-11-28 행정망):
+                # 한글 2024 가 같은 원본을 HWPX 로 저장한 정답의 변경 추적 표시(삭제 184·삽입 253)와 rhwp 변환본(183·253)이
+                # 같은 꼴이고, 화면에 보이는 글은 가시 글이다 — 5.x 실물 1건은 가시 글 2,611자 = 변환 2,611자.
+                # 원본 전체 글 기준 판정은 참고로 남긴다.
+                A2.visible_reference = {"basis": "visible", "raw_verdict": A.verdict,
+                                        "raw_score": None if A.score is None else round(A.score, 2),
+                                        "raw_reasons": [r for r in A.reasons if r["level"] == "FAIL"],
+                                        "raw_chars": len(norm(plain_text(orig))),
+                                        "visible_chars": len(norm(plain_text(vis_doc))),
+                                        "note": "공식 판정은 변경 추적으로 숨겨진 글을 뺀 원본(한글 화면에 보이는 글) 기준. 숨겨진 글까지 넣은 원본 기준 판정은 참고."}
+                return A2
         except Exception as e:  # 참고 판정이 실패해도 공식 판정은 그대로 둔다
             A.visible_reference = {"error": f"{type(e).__name__}: {e}"}
     return A
@@ -1177,9 +1228,14 @@ def to_markdown(a: Audit) -> str:
         L += ["## 판정 이유", ""] + [f"- [{x['level']}] {x['code']}: {x['msg']}" for x in d["reasons"]] + [""]
     vr = d.get("visible_reference")
     if vr:
-        L += ["## 가시 글 기준 참고 (공식 판정 아님)", ""]
+        L += ["## 변경 추적 — 판정 기준" if vr.get("basis") == "visible" else "## 가시 글 기준 참고 (공식 판정 아님)", ""]
         if "error" in vr:
             L += [f"- 참고 판정 실패: {vr['error']}", ""]
+        elif vr.get("basis") == "visible":
+            L += [f"- 이 판정은 원본 글 {vr['raw_chars']}자 중 변경 추적으로 숨겨진 글을 뺀 가시 글 {vr['visible_chars']}자 기준이다(한글 화면에 보이는 글).",
+                  f"- 숨겨진 글까지 넣은 원본 기준 판정(참고): **{vr['raw_verdict']}**" + (f" · 점수 {vr['raw_score']:.1f}/100" if vr.get('raw_score') is not None else ""),
+                  f"- {vr['note']}"]
+            L += [f"- [{x['level']}] {x['code']}: {x['msg']}" for x in vr.get('raw_reasons', [])] + [""]
         else:
             L += [f"- 원본 글 {vr['raw_chars']}자 중 변경 추적으로 숨겨진 글을 뺀 가시 글 {vr['visible_chars']}자 기준으로 다시 비교했다.",
                   f"- 가시 글 기준 판정: **{vr['verdict']}**" + (f" · 점수 {vr['score']:.1f}/100" if vr.get('score') is not None else ""),

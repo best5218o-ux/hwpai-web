@@ -57,7 +57,9 @@ def read_tracked(src: str):
                 kind = struct.unpack_from("<I", pl, 0)[0]
                 y, mo, d, h, mi = struct.unpack_from("<5H", pl, 4)
                 author = struct.unpack_from("<H", pl, 14)[0]
-                hide = struct.unpack_from("<I", pl, 22)[0]
+                # 삽입·삭제(26바이트): …속성(4)·숨김(4) — 숨김은 22. 글자·문단 모양 변경(30바이트)은 속성 뒤에 바뀐 모양 ID(4)가
+                # 끼어 숨김이 26 에 있다. 22 를 숨김으로 읽으면 모양 ID 가 1 인 정의가 hide="1" 이 된다(행정망 실물: 한글 저장본은 0, C122).
+                hide = struct.unpack_from("<I", pl, 26)[0] if kind in (0x12, 0x13) and len(pl) >= 30 else (struct.unpack_from("<I", pl, 22)[0] if kind in (0x10, 0x11) else 0)
                 try:
                     dt = datetime(y, mo, d, h, mi) - timedelta(hours=9)   # 한글은 현지(KST) 시각을 저장하고 HWPX 는 UTC 로 적는다
                     date = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -129,6 +131,7 @@ def read_tracked(src: str):
                 u2c = pp.get("u2c") or []
                 pp["cs"] = [(u2c[min(a, len(u2c) - 1)] if u2c else 0, sid)
                             for a, sid in (struct.unpack_from("<II", csb, q) for q in range(0, len(csb) - 7, 8))]
+                pp["cs_units"] = [struct.unpack_from("<I", csb, q)[0] for q in range(0, len(csb) - 7, 8)]   # 글자 모양 구간 시작(유닛) — charTcId 묶음 구간(C122)
                 paras.append(pp)
         return defs, authors, paras
     finally:
@@ -148,11 +151,13 @@ def _para(text: bytes, rng: bytes, defs):
     units = struct.unpack("<%dH" % n, text[:2 * n]) if n else ()
     hid = [False] * n
     marks = []   # (s, e, kind, tc)
+    fmarks = []  # 글자·문단 모양 변경 구간 (s, e, tc, 종류 0x12·0x13) — 한컴은 hp:run@charTcId·hp:p@paraTcId 로 쓴다(C122)
     for off in range(0, len(rng) - 11, 12):
         s, e, tg = struct.unpack_from("<III", rng, off)
         kind, ident = tg >> 24, tg & 0xFFFFFF
         if 1 <= ident <= len(defs) and defs[ident - 1]["raw_kind"] == kind:
             if defs[ident - 1]["kind"] not in _MARKED:
+                fmarks.append((s, min(e, n), ident, kind))
                 continue   # 글자·문단 모양 변경 이력은 본문 표식이 아니다(한컴은 charTcId/paraTcId) — 싣지 않고 정의만 header 에 둔다
             marks.append((s, min(e, n), ident))
             if defs[ident - 1]["hide"] == 1 and defs[ident - 1]["kind"] == "Delete":
@@ -202,7 +207,7 @@ def _para(text: bytes, rng: bytes, defs):
     cmarks = [(u2c[a], u2c[min(b, n)], tc) for (a, b, tc) in marks]
     return {"text": "".join(vis), "full": "".join(full) if plain else None, "marks": cmarks if plain else [], "plain": plain, "n": n,
             "has_marks": bool(marks), "end_del": end_del, "toks": toks, "umarks": marks, "hid": hid,
-            "end_unit": n - 1 if n and units[n - 1] == 13 else n, "u2c": u2c}
+            "end_unit": n - 1 if n and units[n - 1] == 13 else n, "u2c": u2c, "fmarks": fmarks}
 
 
 def _group(hp):
@@ -312,9 +317,11 @@ def apply(src: str, dst: str):
             NEED_FALLBACK.append(dst)
             return 0, 0, "전체 구조 모드 불가 — 최종 본문으로 다시 변환"
         return full
+    hp_raw = hp
     hp = _group(hp)
     if not any(p["has_marks"] for p in hp):
-        return 0, 0, ""
+        n = apply_format_ids(dst, hp_raw, defs, authors)
+        return (n, 0, "글자·문단 모양 변경 이력만") if n else (0, 0, "")
     zin = zipfile.ZipFile(dst)
     names = zin.namelist()
     secnames = sorted((n for n in names if re.fullmatch(r"Contents/section\d+\.xml", n)), key=lambda s: int(re.findall(r"\d+", s)[0]))
@@ -511,6 +518,7 @@ def apply(src: str, dst: str):
     zin.close()
     import os
     os.replace(tmp, dst)
+    apply_format_ids(dst, hp_raw, defs, authors)
     return done, skipped, ""
 
 
@@ -559,7 +567,7 @@ def _slots_with_text(xml: str):
                     pstack.pop()
             continue
         if name == "hp:p":
-            d = {"slots": [], "p_start": m.start(), "tag_end": m.end(), "end": None, "runs_end": []}
+            d = {"slots": [], "p_start": m.start(), "tag_end": m.end(), "end": None, "runs_end": [], "runs": []}
             if "hp:fieldBegin" not in stack:   # 메모 등 필드 안 문단은 원본에서 다른 자리(메모 목록)에 있다 — 맞춤 대상에서 뺀다
                 paras.append(d)
             if not selfclose:
@@ -570,6 +578,8 @@ def _slots_with_text(xml: str):
         # 이 요소의 소유 문단: 부모가 문단이면 그 문단, 부모가 run 이면 run 의 소유자, 그 밖에는 None(불투명 내부)
         if parent == "hp:p":
             my = cur_owner
+            if name == "hp:run" and cur_owner is not None:
+                cur_owner["runs"].append((m.start(), m.end()))
             if name == "hp:linesegarray" and cur_owner is not None:
                 cur_owner["lsa_start"] = m.start()
         elif parent == "hp:run":
@@ -756,4 +766,121 @@ def apply_full(src, dst, defs, authors, hp):
     zin.close()
     import os
     os.replace(tmp, dst)
+    apply_format_ids(dst, hp, defs, authors)
     return done, skipped, "전체 구조 모드(지운 문단·표 포함)"
+
+
+# ---------------------------------------------------------------- 글자·문단 모양 변경 이력 (C122)
+# 원본 문단의 범위 태그(PARA_RANGE_TAG) 중 종류 0x12(글자 모양 변경)·0x13(문단 모양 변경)은 본문 표식이 아니라
+# 한컴 HWPX 에서 hp:run@charTcId·hp:p@paraTcId 로 적힌다(행정망 실물 1건: 한글 2024 저장본 문단 528곳이 이 속성을 가짐, 우리 변환본은 0곳).
+# 글자 모양 변경은 새 글자 모양을 만들므로 그 구간 경계는 변환본의 묶음(hp:run) 경계와 겹친다 — 묶음의 첫 글자가 구간 안이면 그 묶음에 단다.
+# 문단 맞춤은 전체 구조 모드와 같은 방식(원본 유닛 토큰 ↔ 변환본 글 조각)이며, 맞지 않는 문단은 건드리지 않는다.
+def _with_attr(tag: str, name: str, val) -> str:
+    if f' {name}="' in tag:
+        return tag
+    cut = len(tag) - (2 if tag.endswith("/>") else 1)
+    return tag[:cut] + f' {name}="{val}"' + tag[cut:]
+
+
+def apply_format_ids(dst, hp, defs, authors):
+    """변환본 dst 에 charTcId·paraTcId 를 단다. 단 문단 수를 돌려준다(없으면 0)."""
+    if not any(A.get("fmarks") for A in hp):
+        return 0
+    zin = zipfile.ZipFile(dst)
+    names = zin.namelist()
+    secnames = sorted((n for n in names if re.fullmatch(r"Contents/section\d+\.xml", n)), key=lambda s: int(re.findall(r"\d+", s)[0]))
+    xmls = {n: zin.read(n).decode("utf-8") for n in secnames}
+    header = zin.read("Contents/header.xml").decode("utf-8")
+    BP = []
+    for n in secnames:
+        for d in _slots_with_text(xmls[n]):
+            d["sec"] = n
+            BP.append(d)
+    if len(BP) != len(hp):
+        zin.close()
+        return 0
+    import bisect
+    edits = {n: [] for n in secnames}   # (시작, 끝, 새 태그)
+    done = 0
+    for A, P in zip(hp, BP):
+        fm = A.get("fmarks") or []
+        if not fm:
+            continue
+        at = _align(A, P)
+        if at is None:
+            continue
+        x = xmls[P["sec"]]
+        hit = False
+        ptc = next((tc for (s0, e0, tc, k) in fm if k == 0x13), None)
+        if ptc is not None:
+            tag = x[P["p_start"]:P["tag_end"]]
+            new = _with_attr(tag, "paraTcId", ptc)
+            if new != tag:
+                edits[P["sec"]].append((P["p_start"], P["tag_end"], new))
+                hit = True
+        cm = [(s0, e0, tc) for (s0, e0, tc, k) in fm if k == 0x12 and e0 > s0]
+        runs = P.get("runs") or []
+        if cm and runs:
+            # 묶음마다 원본 유닛 구간 [시작, 끝)을 정한다. 변환본 묶음이 원본 글자 모양 구간과 하나씩 맞으면(전체 구조 모드) 그 경계를 쓰고 —
+            # 글자 없는 묶음(문단 끝 나눔만 든 묶음)도 자리를 갖는다 — 아니면 묶음 첫 글자의 유닛 위치로 정한다.
+            cs = A.get("cs_units") or []
+            n_end = A.get("n", 0)
+            spans = {}
+            if len(cs) == len(runs):
+                for r in range(len(runs)):
+                    spans[r] = (cs[r], cs[r + 1] if r + 1 < len(cs) else n_end)
+            else:
+                S = P["slots"]
+                slot2unit = {j: u for u, j in at.items() if j < len(S) and S[j][0] == "c"}
+                starts = [a for a, _b in runs]
+                first = {}
+                for j, (kd, _ch, pos, _t) in enumerate(S):
+                    if kd == "c" and j in slot2unit:
+                        first.setdefault(bisect.bisect_right(starts, pos) - 1, slot2unit[j])
+                keys = sorted(k for k in first if k >= 0)
+                for q, r in enumerate(keys):
+                    spans[r] = (first[r], first[keys[q + 1]] if q + 1 < len(keys) else n_end)
+            for r, (u0, u1) in spans.items():
+                # 한컴 규칙(공개 표본 #5169 의 한컴 2020 변환본 68곳 대조): 묶음 구간과 겹치는 글자 모양 변경 구간 중 가장 뒤에서 시작하는 것
+                ov = [(s0, tc) for (s0, e0, tc) in cm if s0 < max(u1, u0 + 1) and e0 > u0]
+                if not ov:
+                    continue
+                tc = max(ov)[1]
+                a, b = runs[r]
+                tag = x[a:b]
+                new = _with_attr(tag, "charTcId", tc)
+                if new != tag:
+                    edits[P["sec"]].append((a, b, new))
+                    hit = True
+        done += hit
+    if not done:
+        zin.close()
+        return 0
+    newx = {}
+    for n, lst in edits.items():
+        if lst:
+            s = xmls[n]
+            for a, b, new in sorted(lst, reverse=True):
+                s = s[:a] + new + s[b:]
+            newx[n] = s
+    if "<hh:trackChanges" not in header:
+        if "</hh:refList>" not in header:
+            zin.close()
+            return 0
+        tcxml = "".join(f'<hh:trackChange type="{d["kind"]}" date="{d["date"]}" authorID="{d["author"]}" hide="{d["hide"]}" id="{k + 1}"/>' for k, d in enumerate(defs))
+        authxml = "".join(f'<hh:trackChangeAuthor name="{escape(a["name"], {chr(34): "&quot;"})}" mark="{a["mark"]}" id="{k + 1}"/>' for k, a in enumerate(authors or [{"name": "user", "mark": 1}]))
+        header = header.replace("</hh:refList>", f'<hh:trackChanges itemCnt="{len(defs)}">{tcxml}</hh:trackChanges><hh:trackChangeAuthors itemCnt="{max(len(authors), 1)}">{authxml}</hh:trackChangeAuthors></hh:refList>', 1)
+    tmp = dst + ".fmt"
+    with zipfile.ZipFile(tmp, "w") as zo:
+        for zi in zin.infolist():
+            if zi.filename in newx:
+                data = newx[zi.filename].encode("utf-8")
+            elif zi.filename == "Contents/header.xml":
+                data = header.encode("utf-8")
+            else:
+                data = zin.read(zi.filename)
+            zo.writestr(zi, data, compress_type=zi.compress_type)
+    zin.close()
+    import os
+    os.replace(tmp, dst)
+    return done

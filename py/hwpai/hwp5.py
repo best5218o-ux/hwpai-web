@@ -80,6 +80,127 @@ def iter_records(data: bytes):
         i += size
 
 
+# C120: 본문 레코드 level 이 모두 0 인(평평한) 구역의 깊이를 레코드 문법으로 되살린다 — 엔진 flat_levels.rs 와 같은 규칙.
+# 근거: 공개 HWP5 2,982건을 평평하게 만든 뒤 되살려 원래 level 과 2,971건(99.6%) 일치. 행정망 실물 1건(한글 2024 는 표 16 ·
+# 사각형 337 을 엶)이 이 꼴이다. level 이 하나라도 0 이 아니면 그대로 둔다.
+_FLAT_EXT = {1, 2, 3, 11, 12, 14, 15, 16, 17, 18, 21, 22, 23}
+_FLAT_INLINE8 = {4, 5, 6, 7, 8, 19, 20}
+_FLAT_PARA_CHILD = {0x43, 0x44, 0x45, 0x46}
+_FLAT_SHAPE_SPECIFIC = {0x4E, 0x4F, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x5A}
+def _flat_ctrl_ids(text):
+    ids = []; i = 0
+    while i + 1 < len(text):
+        c = struct.unpack_from("<H", text, i)[0]
+        if c in _FLAT_EXT: ids.append(bytes(text[i + 2:i + 6])); i += 16
+        elif c in _FLAT_INLINE8: i += 16
+        else: i += 2
+    return ids
+def _flat_container_children(d):
+    for tail in (4, 0):
+        for n in range(1, 4096):
+            k = len(d) - tail - 2 - 4 * n
+            if k < 0: break
+            if struct.unpack_from("<H", d, k)[0] == n and all(d[k + 2 + 4 * j + 3] == 0x24 for j in range(n)):
+                return n
+    return 0
+def _flat_table_cells(d):
+    if len(d) < 18: return 0
+    rows = struct.unpack_from("<H", d, 4)[0]
+    if len(d) < 18 + 2 * rows: return 0
+    return sum(struct.unpack_from("<%dH" % rows, d, 18))
+
+def _flat_rebuild(recs):
+
+    lv = [None] * len(recs); p = [0]
+    def peek():
+        return recs[p[0]][0] if p[0] < len(recs) else None
+    def take(level):
+        lv[p[0]] = level; p[0] += 1; return recs[p[0] - 1]
+    def para(L, last=True):
+        take(L); text = b""
+        while peek() in _FLAT_PARA_CHILD:
+            t, dd = take(L + 1)
+            if t == 0x43: text = dd
+        for cid in _flat_ctrl_ids(text):
+            if peek() != 0x47 or bytes(recs[p[0]][1][:4]) != cid: break
+            ctrl(L + 1)
+        # 글에 없는 컨트롤: 최상위 문단이거나 목록의 마지막 문단이 아니면 이 문단의 것
+        while peek() == 0x47 and (L == 0 or not last):
+            ctrl(L + 1)
+    def plist(L):
+        _, d = take(L)
+        n = struct.unpack_from("<H", d, 0)[0] if len(d) >= 2 else 0
+        for k in range(n):
+            if peek() != 0x42: break
+            para(L, k == n - 1)
+    def ctrl(C):
+        _, d = take(C); cid = d[:4][::-1]
+        if cid == b"tbl ":
+            while peek() in (0x48, 0x57):
+                if peek() == 0x48: plist(C + 1)          # 캡션
+                else: take(C + 1)
+            if peek() == 0x4D:
+                _, td = take(C + 1)
+                for _ in range(_flat_table_cells(td)):
+                    if peek() != 0x48: break
+                    plist(C + 1)
+            while peek() not in (None, 0x42, 0x47, 0x48): take(C + 1)
+            return
+        if cid == b"eqed":
+            while peek() == 0x48: plist(C + 1)
+            while peek() in (0x57, 0x58): take(C + 1)
+            return
+        if cid == b"gso ":
+            while peek() == 0x57: take(C + 1)
+            while peek() == 0x48: plist(C + 1)          # 캡션
+            while peek() == 0x57: take(C + 1)
+            if peek() == 0x4C: shape(C + 1)
+            return
+        owner = cid in (b"head", b"foot", b"fn  ", b"en  ", b"tcmt", b"secd")
+        listed = False
+        while True:
+            t = peek()
+            if t is None or t in (0x42, 0x47, 0x4C, 0x4D, 0x4E, 0x4F, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x58, 0x5A, 0x5D): return
+            if t == 0x48:
+                if not owner or (listed and cid != b"secd"): return
+                plist(C + 1); listed = True
+            else: take(C + 1)
+    def shape(S):
+        _, d = take(S)
+        if d[:4][::-1] == b"$con":
+            while peek() == 0x57: take(S + 1)
+            for _ in range(_flat_container_children(d)):
+                if peek() != 0x4C: break
+                shape(S + 1)
+            return
+        while peek() == 0x57: take(S + 1)
+        if peek() == 0x48: plist(S + 1)                 # 글상자
+        if peek() in _FLAT_SHAPE_SPECIFIC: take(S + 1)
+        while peek() == 0x57: take(S + 1)
+    while p[0] < len(recs):
+        if peek() == 0x42: para(0, False)
+        elif peek() == 0x5D: take(1)
+        elif peek() == 0x48: plist(1)
+        else: take(0)
+    return lv
+
+
+def section_records(data: bytes) -> list:
+    """구역 레코드 [(태그, level, 내용)] — 문단 머리 뒤 레코드가 머리보다 깊지 않은 곳이 있으면(정상 저장본에 없는 꼴) 문법으로 되살린 level."""
+    recs = list(iter_records(data))
+    broken = any(a[0] == T_PARA_HEADER and b[0] in _FLAT_PARA_CHILD and b[1] <= a[1] for a, b in zip(recs, recs[1:]))
+    if broken:
+        import sys as _sys
+        old = _sys.getrecursionlimit()
+        _sys.setrecursionlimit(max(old, 20000))
+        try:
+            lv = _flat_rebuild([(t, p) for t, _l, p in recs])
+        finally:
+            _sys.setrecursionlimit(old)
+        recs = [(t, (l if l is not None else 0), p) for (t, _x, p), l in zip(recs, lv)]
+    return recs
+
+
 def _inflate(raw: bytes) -> bytes:
     for wbits in (-15, 15):
         try:
@@ -167,7 +288,9 @@ class DocInfo:
                     self.para_outline.append(level if kind == 1 else 0)
                 elif tag == T_DOC_TRACK_CHANGE:
                     kind = struct.unpack_from("<I", pl, 0)[0]
-                    hide = struct.unpack_from("<I", pl, 22)[0] if len(pl) >= 26 else 0
+                    # 숨김은 삽입(0x10)·삭제(0x11) 레코드의 22 에만 있다. 글자·문단 모양 변경(0x12·0x13, 30바이트)은 22 가 바뀐 모양 ID 라
+                    # 숨김으로 읽으면 모양 ID 가 1 인 변경 구간의 글이 「안 보이는 글」로 빠진다(행정망 실물, C122). 모양 변경은 글을 숨기지 않는다.
+                    hide = struct.unpack_from("<I", pl, 22)[0] if len(pl) >= 26 and kind in (0x10, 0x11) else 0
                     self.track_changes.append((kind, 1 if hide == 1 else 0))
             except struct.error:
                 continue
@@ -185,7 +308,7 @@ class DocInfo:
 class SectionParser:
     def __init__(self, data: bytes, info: DocInfo, state: dict):
         tags, lvls, pls = [], [], []
-        for t, lv, pl in iter_records(data):
+        for t, lv, pl in section_records(data):
             tags.append(t)
             lvls.append(lv)
             pls.append(pl)

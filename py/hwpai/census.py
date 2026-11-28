@@ -13,7 +13,7 @@ import zipfile
 
 import olefile
 
-from .hwp5 import FLAG_COMPRESSED, FLAG_DISTRIBUTE, FLAG_ENCRYPTED, _decrypt_viewtext, _inflate, iter_records
+from .hwp5 import section_records, FLAG_COMPRESSED, FLAG_DISTRIBUTE, FLAG_ENCRYPTED, _decrypt_viewtext, _inflate, iter_records
 
 # ---- HWP: 컨트롤 ID → 구성요소 이름 ----
 CTRL_NAMES = {
@@ -93,7 +93,7 @@ def hwp_census(path: str) -> dict:
                 defs[DEF[t]] += 1
         for data in _sections(ole, flags):
             tags, lvls, pls = [], [], []
-            for t, lv, pl in iter_records(data):
+            for t, lv, pl in section_records(data):
                 tags.append(t)
                 lvls.append(lv)
                 pls.append(pl)
