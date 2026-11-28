@@ -1393,6 +1393,99 @@ def _old_font_catalog():
     return _FONT_CAT[0]
 
 
+def _fix_old_equation_sizes(src, dst):
+    """C130(끄려면 HWPAI_OLDEQ=0): HWP 2.x·3.0 원본의 수식 크기를 한글 2024 가 다시 잰 값으로 바꾼다.
+    한글 2024 는 옛 문서를 열 때 수식을 자기 조판기로 다시 재지만, HWPX 는 저장값을 그대로 쓴다.
+    재는 규칙은 eqsize.py(행정망 한글 2024 탐침 800여 개로 거꾸로 맞춘 것). 수식 글이 깨져 한글도 다시 재지 못하는 꼴
+    (따옴표·중괄호 짝이 안 맞음)은 건드리지 않는다. 바꾼 수식 수를 돌려준다."""
+    import re, zipfile, os, html
+    ver = _old_format_version(src)
+    if ver not in ("2.0", "2.1", "3.0"):
+        return 0
+    from .eqsize import measure
+    try:
+        zin = zipfile.ZipFile(dst)
+        secs = [n for n in zin.namelist() if re.fullmatch(r"Contents/section\d+\.xml", n)]
+        eqre = re.compile(r'<hp:equation\b([^>]*)>(.*?)</hp:equation>', re.S)
+        total = [0]
+        def rep(m):
+            a, b = m.group(1), m.group(2)
+            bu = re.search(r'baseUnit="(\d+)"', a)
+            sz = re.search(r'<hp:sz width="(\d+)"([^>]*?)height="(\d+)"', b)
+            sc = re.search(r'<hp:script>(.*?)</hp:script>', b, re.S)
+            if not (bu and sz):
+                return m.group(0)
+            scr = html.unescape(sc.group(1)) if sc else ""
+            if scr.count('"') % 2 or scr.count("{") != scr.count("}"):
+                return m.group(0)
+            try:
+                nw, nh = measure(scr, int(bu.group(1)))
+            except Exception:
+                return m.group(0)
+            if (nw, nh) == (int(sz.group(1)), int(sz.group(3))):
+                return m.group(0)
+            total[0] += 1
+            b2 = b[:sz.start()] + f'<hp:sz width="{nw}"{sz.group(2)}height="{nh}"' + b[sz.end():]
+            return f'<hp:equation{a}>{b2}</hp:equation>'
+        def grow_tables(x, y):
+            # 한글은 수식 높이를 다시 재면 그 수식이 든 가장 안쪽 표의 크기(hp:sz 높이)에만 늘어난 만큼을 더하고
+            # 칸 높이는 그대로 둔다(정답지 v21_12: 수식 2700→2988, 안쪽 표 26884→27172, 바깥 표·칸은 그대로).
+            # 줄마다 가장 많이 늘어난 수식 높이를 더한다. x = 바꾸기 전, y = 바꾼 뒤 본문.
+            ev = []
+            for m0, m1 in zip(eqre.finditer(x), eqre.finditer(y)):
+                h0 = re.search(r'<hp:sz width="\d+"[^>]*?height="(\d+)"', m0.group(2))
+                h1 = re.search(r'<hp:sz width="\d+"[^>]*?height="(\d+)"', m1.group(2))
+                if h0 and h1 and int(h1.group(1)) > int(h0.group(1)):
+                    ev.append((m1.start(), int(h1.group(1)) - int(h0.group(1))))
+            if not ev:
+                return y
+            spans, st = [], []
+            for t in re.finditer(r'<hp:tbl\b|</hp:tbl>|<hp:tr\b', y):
+                if t.group(0) == '<hp:tbl':
+                    st.append([t.start(), -1])
+                elif t.group(0) == '<hp:tr':
+                    if st: st[-1][1] += 1
+                elif st:
+                    a0, _ = st.pop(); spans.append((a0, t.end()))
+            rows = {}
+            for pos, dh in ev:
+                inner = [sp for sp in spans if sp[0] < pos < sp[1]]
+                if not inner:
+                    continue
+                t0, t1 = max(inner)
+                row = sum(1 for _ in re.finditer(r'<hp:tr\b', y[t0:pos])) - sum(
+                    sum(1 for _ in re.finditer(r'<hp:tr\b', y[a:b_])) for a, b_ in spans if t0 < a and b_ < pos)
+                rows[(t0, row)] = max(rows.get((t0, row), 0), dh)
+            add = {}
+            for (t0, _), dh in rows.items():
+                add[t0] = add.get(t0, 0) + dh
+            for t0 in sorted(add, reverse=True):
+                m = re.compile(r'(<hp:sz width="\d+"[^>]*?height=")(\d+)(")').search(y, t0)
+                if m:
+                    y = y[:m.start(2)] + str(int(m.group(2)) + add[t0]) + y[m.end(2):]
+            return y
+        patched = {}
+        for n in secs:
+            x = zin.read(n).decode("utf-8")
+            y = eqre.sub(rep, x)
+            if y != x:
+                if os.environ.get("HWPAI_OLDEQTBL", "1") == "1":
+                    y = grow_tables(x, y)
+                patched[n] = y.encode("utf-8")
+        if not patched:
+            zin.close(); return 0
+        tmp = dst + ".tmp"
+        with zipfile.ZipFile(tmp, "w") as zout:
+            for zi in zin.infolist():
+                zout.writestr(zi, patched.get(zi.filename) or zin.read(zi.filename), compress_type=zi.compress_type)
+        zin.close()
+        os.replace(tmp, dst)
+        return total[0]
+    except Exception as _e:
+        _err(f"oldeq {type(_e).__name__}: {str(_e)[:80]}")
+        return 0
+
+
 def _fix_old_format(src, dst):
     """옛 형식(1.x·2.0·2.1·3.0) 변환본을 한글 2024 가 같은 원본을 열어 저장한 HWPX 와 같은 꼴로 맞춘다.
     근거: 한글 2024 자동 저장 정답지(옛 실물 39건 + 탐침 문서 4건, 2026-11-28).
@@ -2189,6 +2282,10 @@ def _apply_all(src, dst):
         n = _fix_old_format(src, dst)
         if n:
             notes.append(f"옛 형식 문서의 개체 속성·날짜·메일머지 필드 {n}곳을 한글 2024 가 여는 꼴로 맞춤(C123)")
+    if os.environ.get("HWPAI_OLDEQ", "1") == "1":
+        n = _fix_old_equation_sizes(src, dst)
+        if n:
+            notes.append(f"옛 한글(2.x·3.0) 수식 {n}개의 크기를 한글 2024 가 다시 재는 값으로 맞춤(C130)")
     if os.environ.get("HWPAI_HMLADDR", "1") == "1":
         n = _fix_hml_cell_addr(src, dst)
         if n:
