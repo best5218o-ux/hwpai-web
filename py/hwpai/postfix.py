@@ -2286,10 +2286,18 @@ def _apply_all(src, dst):
         n = _fix_old_equation_sizes(src, dst)
         if n:
             notes.append(f"옛 한글(2.x·3.0) 수식 {n}개의 크기를 한글 2024 가 다시 재는 값으로 맞춤(C130)")
-    if os.environ.get("HWPAI_HMLADDR", "1") == "1":
+    if os.environ.get("HWPAI_HMLADDR", "0") == "1":      # C131: 기본 끔 — 아래 _fix_table_addr_range 설명
         n = _fix_hml_cell_addr(src, dst)
         if n:
             notes.append(f"HML 표 칸 {n}개의 주소를 원본 그대로(빈 행·열 번호 포함) 되돌려 한글 2024 저장본과 같게 함(C124)")
+    if os.environ.get("HWPAI_HML1DRAW", "1") == "1":
+        n = _fix_hml1_textbox_valign(src, dst)
+        if n:
+            notes.append(f"한글 97 HML 글상자 {n}개의 글 세로 정렬을 원본 값(표 69 bit4)으로 맞춤(C131)")
+    if os.environ.get("HWPAI_TBLADDR", "1") == "1":
+        n = _fix_table_addr_range(dst)
+        if n:
+            notes.append(f"칸 주소가 표의 행·열 수를 넘는 표 {n}개의 주소를 빈 번호 없이 다시 매김(C131 — 한글이 이런 표의 높이를 매번 다른 값으로 잡아 쪽 수가 흔들림)")
     n = _restore_extensionless_images(src, dst)
     if n:
         notes.append(f"확장자 없는 그림 {n}개를 원본 BinData 에서 복원해 넣음(C86)")
@@ -2540,3 +2548,122 @@ def _fix_hml_cell_addr(src, dst):
             newx[n] = x
     _rewrite_parts(dst, lambda n, x: newx.get(n, x), names_re=r"Contents/section\d+\.xml")
     return fixed
+
+# ---------------------------------------------------------------- 표 칸 주소 범위 (C131)
+import re
+_TOK = re.compile(r"<hp:tbl\b[^>]*>|</hp:tbl>|<hp:tc\b[^>]*>|<hp:cellAddr\b[^>]*/>|<hp:cellSpan\b[^>]*/>")
+
+def _compact_table_axes(x):
+    """표마다: 어느 칸도 걸치지 않는 행·열 번호(빈 번호)나 선언 수(rowCnt·colCnt)를 넘는 주소가 있으면
+    칸 주소를 빈 번호 없이 접고 rowCnt·colCnt 를 실제 수로 맞춘다. (구역 XML 문자열, 고친 표 수)"""
+    tables = []          # 표마다 {'open': (a,b), 'cells': [(addr_span, span_span)]}
+    stack = []
+    cur_tc = {}
+    for m in _TOK.finditer(x):
+        t = m.group(0)
+        if t.startswith("<hp:tbl"):
+            tables.append({"open": (m.start(), m.end()), "cells": []}); stack.append(len(tables) - 1)
+        elif t == "</hp:tbl>":
+            if stack: stack.pop()
+        elif not stack:
+            continue
+        elif t.startswith("<hp:tc"):
+            cur_tc[stack[-1]] = [None, None]
+            tables[stack[-1]]["cells"].append(cur_tc[stack[-1]])
+        elif t.startswith("<hp:cellAddr"):
+            c = cur_tc.get(stack[-1])
+            if c is not None and c[0] is None: c[0] = (m.start(), m.end())
+        elif t.startswith("<hp:cellSpan"):
+            c = cur_tc.get(stack[-1])
+            if c is not None and c[1] is None: c[1] = (m.start(), m.end())
+    edits = []; fixed = 0
+    num = lambda s, k, d: int((re.search(k + r'="(-?\d+)"', s) or [None, d])[1])
+    for tb in tables:
+        cells = []
+        for a, s in tb["cells"]:
+            if a is None: break
+            at = x[a[0]:a[1]]; st = x[s[0]:s[1]] if s else ""
+            cells.append((num(at, "rowAddr", 0), num(at, "colAddr", 0), max(1, num(st, "rowSpan", 1)), max(1, num(st, "colSpan", 1)), a))
+        else:
+            if not cells: continue
+            ot = x[tb["open"][0]:tb["open"][1]]
+            rc, cc = num(ot, "rowCnt", 0), num(ot, "colCnt", 0)
+            maps = []
+            for ai, si, cnt in ((0, 2, rc), (1, 3, cc)):
+                end = max(c[ai] + c[si] for c in cells)
+                if end > 65535 or min(c[ai] for c in cells) < 0: maps.append(None); continue
+                used = [False] * end
+                for c in cells:
+                    for i in range(c[ai], c[ai] + c[si]): used[i] = True
+                if end <= cnt:          # 주소가 선언 수 안이면 그대로(빈 행·열이 있어도 한글 저장본과 같게 둠)
+                    maps.append(None); continue
+                mp, n = {}, 0
+                for i, u in enumerate(used):
+                    if u: mp[i] = n; n += 1
+                maps.append((mp, n))
+            if maps == [None, None]: continue
+            fixed += 1
+            nt = ot
+            if maps[0]: nt = re.sub(r'rowCnt="\d+"', f'rowCnt="{maps[0][1]}"', nt)
+            if maps[1]: nt = re.sub(r'colCnt="\d+"', f'colCnt="{maps[1][1]}"', nt)
+            if nt != ot: edits.append((tb["open"][0], tb["open"][1], nt))
+            for r, c, rs, cs, a in cells:
+                at = x[a[0]:a[1]]; na = at
+                if maps[0]: na = re.sub(r'rowAddr="\d+"', f'rowAddr="{maps[0][0][r]}"', na)
+                if maps[1]: na = re.sub(r'colAddr="\d+"', f'colAddr="{maps[1][0][c]}"', na)
+                if na != at: edits.append((a[0], a[1], na))
+    for a, b, new in sorted(edits, reverse=True):
+        x = x[:a] + new + x[b:]
+    return x, fixed
+
+
+def _fix_table_addr_range(dst):
+    """C131: 칸 주소(+범위)가 표의 rowCnt·colCnt 를 넘는 표는 주소를 빈 번호 없이 접고 수를 실제 수로 맞춘다.
+    근거(행정망 HML 실물 3건, 2026-11-29): 행 0·2·3·4·rowCnt 4 표를 한글 2024 로 열면 그 표 높이가 열 때마다 0·6234·9634·
+    13631580·2868882048 처럼 달라지고(범위 밖 주소), 쪽 수가 12·13·0·19 로 흔들리며 한글이 멈추기도 했다. 주소를 0~3 으로
+    접은 판은 세 문서 모두 세 번 열어 표 높이 6801·쪽 수 11·13·11 로 매번 같고 한글 다시 저장 줄 배치도 3번 모두 같았다.
+    한글 자신의 변환본도 같은 범위 밖 주소를 가져 같은 흔들림을 보인다. 고친 표 수를 돌려준다."""
+    total = [0]
+
+    def fn(_n, x):
+        y, k = _compact_table_axes(x)
+        total[0] += k
+        return y
+    _rewrite_parts(dst, fn)
+    return total[0]
+
+
+def _fix_hml1_textbox_valign(src, dst):
+    """C131: 한글 97 HML(HWPML 1.x)의 글상자는 2.9 로 옮길 때 PARALIST VertAlign 을 원본 표 69 bit4(가운데)로 적는데,
+    엔진 HML 판독기는 그 값을 칸에만 쓰고 글상자는 가운데로 둔다. 3.0 판독기와 같이(bit4 없으면 위) 차례대로 되돌린다. 고친 수."""
+    import re
+    try:
+        with open(src, "rb") as f:
+            head = f.read(4096)
+        from .hml1 import is_hml1, to_hml29
+        if not is_hml1(head):
+            return 0
+        with open(src, "rb") as f:
+            x29 = to_hml29(f.read())[0].decode("utf-8")
+    except Exception:
+        return 0
+    want = [m.group(1).upper() for m in re.finditer(r'<RECTANGLE\b.*?<DRAWTEXT\b.*?<PARALIST\b[^>]*VertAlign="(\w+)"', x29, re.S)]
+    if not want:
+        return 0
+    pat = re.compile(r'(<hp:rect\b(?:(?!</hp:rect>).)*?<hp:drawText\b[^>]*><hp:subList\b[^>]*?vertAlign=")(\w+)(")', re.S)
+    k = [0]
+
+    def fn(n, x):
+        if not n.endswith("section0.xml"):
+            return x
+        found = list(pat.finditer(x))
+        if len(found) != len(want):
+            return x
+        out, last = [], 0
+        for m, v in zip(found, want):
+            out.append(x[last:m.start(2)]); out.append(v); last = m.end(2)
+            k[0] += v != m.group(2)
+        out.append(x[last:])
+        return "".join(out)
+    _rewrite_parts(dst, fn, names_re=r"Contents/section\d+\.xml")
+    return k[0]

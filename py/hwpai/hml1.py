@@ -117,6 +117,7 @@ class _Conv:
         self.fonts = {lang: [] for _t, lang in _LANG}
         self.cshapes, self.pshapes = {}, {}
         self.n_lost = 0
+        self.n_draw = 0
 
     # ---- 모양 표
     def cshape(self, size=1000, ratio=100, space=0, color=0, fid=None):
@@ -215,10 +216,77 @@ class _Conv:
             if cap.text().strip():
                 after.append(self.paras(cap))
         if not cells:
-            if _collect(c, "DATA") or _collect(c, "DRAWOBJECT"):
+            draws = _collect(c, "DRAWOBJECT")
+            data = _collect(c, "DATA")
+            if draws and data:
+                shape = self.drawing(data[0], draws[0])
+                if shape:
+                    # 글상자 안 글은 도형 안(DRAWTEXT)으로 옮겼으므로 뒤에 덧붙이지 않는다(캡션만 남김)
+                    after = [self.paras(cap) for cap in _collect(c, "CAPTION") if cap.text().strip()]
+                    return shape, after
+            if data or draws:
                 self.n_lost += 1
             return "", after
         return self.table(cells, box[0] if box else None), after
+
+    # ---- 그리기 개체(글상자·선) — HWP 3.0 그림 정보(표 44)·그리기 공통 헤더(표 68·69)와 같은 값이다.
+    # 엔진의 3.0 판독기가 한글 2024 정답지로 맞춘 규칙을 그대로 따른다(parser/hwp3: 기준 위치·피함·정렬·선 없음 표식).
+    def drawing(self, data: _N, draw: _N) -> str:
+        kinds = [k for k in draw.kids if isinstance(k, _N) and k.name.startswith("DRAW") and k.name not in ("DRAWHEADER",)]
+        if len(kinds) != 1 or kinds[0].name not in ("DRAWTEXTBOX", "DRAWLINE"):
+            return ""                                   # 묶음·다각형 등 — 옮기지 못함(검증서가 알림)
+        body = kinds[0]
+        ci = body.find("DRAWCOMMONINFO") or draw.find("DRAWCOMMONINFO")
+        if ci is None:
+            return ""
+        a = data.a
+        _w = lambda v, names, d: names.get(str(v).upper(), _int(v, d)) if v is not None else d
+        anchor = _w(a.get("ANCHOR"), {"CHAR": 0, "PARA": 1, "PARAGRAPH": 1, "PAGE": 2, "PAPER": 3}, 1)
+        tac = anchor == 0
+        horz, vert = {2: ("Page", "Page"), 3: ("Paper", "Paper")}.get(anchor, ("Column", "Para"))
+        flow = anchor == 1
+        # 표 44 「그림 피함」 0=자리차지 1=투명 2=어울림 — HML 1.x 는 낱말로도 적는다(행정망 실물: ARRANGED)
+        flow_v = _w(a.get("TXTFLOW"), {"OCCUPY": 0, "BLOCK": 0, "TRANSPARENT": 1, "ARRANGED": 2, "ARRANGE": 2}, 2)
+        wrap = {0: "TopAndBottom", 1: "BehindText", 2: "Square"}.get(flow_v, "Square")
+        if tac:
+            wrap = "TopAndBottom"
+
+        def align(v, names):
+            v = _int(v)
+            return (names[-v - 1], 0) if v in (-1, -2, -3) else (names[0], v * 4)
+        ha, ho = align(a.get("XPOS"), ("Left", "Right", "Center"))
+        va, vo = align(a.get("YPOS"), ("Top", "Bottom", "Center"))
+        w, h = max(_int(ci.a.get("WIDTH")) * 4, 1), max(_int(ci.a.get("HEIGHT")) * 4, 1)
+        lc = _int(ci.a.get("LINECOLOR")) & 0xFFFFFFFF
+        fc = _int(ci.a.get("FACECOLOR")) & 0xFFFFFFFF
+        lw = _int(ci.a.get("LINETHICK", ci.a.get("LINEWIDTH")), 0) * 4
+        no_line = lc == 0x10000000
+        so = (f'<SHAPEOBJECT InstId="{1000 + self.n_draw}" Lock="false" NumberingType="Figure" TextWrap="{wrap}" ZOrder="{self.n_draw}">'
+              f'<SIZE Height="{h}" HeightRelTo="Absolute" Protect="false" Width="{w}" WidthRelTo="Absolute"/>'
+              f'<POSITION AffectLSpacing="false" AllowOverlap="{str(flow).lower()}" FlowWithText="{str(flow).lower()}" HoldAnchorAndSO="false"'
+              f' HorzAlign="{ha}" HorzOffset="{ho}" HorzRelTo="{horz}" TreatAsChar="{str(tac).lower()}"'
+              f' VertAlign="{va}" VertOffset="{vo}" VertRelTo="{vert}"/>'
+              '<OUTSIDEMARGIN Bottom="0" Left="0" Right="0" Top="0"/></SHAPEOBJECT>')
+        comp = (f'<SHAPECOMPONENT GroupLevel="0" HorzFlip="false" InstID="{2000 + self.n_draw}" OriHeight="{h}" OriWidth="{w}" VertFlip="false" XPos="0" YPos="0">'
+                '<ROTATIONINFO Angle="0" CenterX="0" CenterY="0"/><RENDERINGINFO>'
+                + "".join(f'<{m} E1="1.00000" E2="0.00000" E3="0.00000" E4="0.00000" E5="1.00000" E6="0.00000"/>' for m in ("TRANSMATRIX", "SCAMATRIX", "ROTMATRIX"))
+                + '</RENDERINGINFO></SHAPECOMPONENT>')
+        line = "" if no_line else f'<LINESHAPE Alpha="0" EndCap="Flat" Style="Solid" Width="{max(lw, 12)}" Color="{lc & 0xFFFFFF}"/>'
+        self.n_draw += 1
+        if body.name == "DRAWLINE":
+            x1, y1 = (0, h) if _int(body.a.get("FLIP", 0)) & 2 else (0, 0)
+            return (f'<LINE EndX="{w}" EndY="{h - y1}" IsReverseHV="false" StartX="{x1}" StartY="{y1}">{so}<DRAWINGOBJECT>{comp}{line}</DRAWINGOBJECT></LINE>')
+        # 글상자: 무색 표식(상위 바이트)이고 RGB 0 이면 흰 면(엔진 3.0 판독기와 같음)
+        rgb = fc & 0xFFFFFF
+        rgb = 0xFFFFFF if (fc >> 24) and rgb == 0 else rgb
+        lm = _int(ci.a.get("LEFTMARGIN")) * 4
+        tm = _int(ci.a.get("RIGHTMARGIN")) * 4                # 표 69: 글상자 여백 [가로, 세로]
+        inner = self.paras(body)
+        return (f'<RECTANGLE Ratio="0" X0="0" X1="{w}" X2="{w}" X3="0" Y0="0" Y1="0" Y2="{h}" Y3="{h}">{so}<DRAWINGOBJECT>{comp}{line}'
+                f'<FILLBRUSH><WINDOWBRUSH Alpha="0" FaceColor="{rgb}" HatchColor="0"/></FILLBRUSH>'
+                f'<DRAWTEXT Editable="false" LastWidth="{w}"><TEXTMARGIN Bottom="{tm}" Left="{lm}" Right="{lm}" Top="{tm}"/>'
+                f'<PARALIST LineWrap="Break" LinkListID="0" LinkListIDNext="0" TextDirection="0" VertAlign="{"Center" if _int(ci.a.get("ETC")) & 16 else "Top"}">{inner}</PARALIST>'
+                '</DRAWTEXT></DRAWINGOBJECT></RECTANGLE>')
 
     def table(self, cells, box):
         geo = []
