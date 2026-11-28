@@ -147,7 +147,9 @@ class Layout:
         top = a.top + (0.14 * f + max(0.0, sup.top - 1.2) if sup else 0)
         bot = a.bot - (0.2 * f - min(0.0, sub.bot) if sub else 0)
         if sup is not None and sup.top - sup.bot > 1.2 * 0.625 + 1e-9: top += 0  # 큰 위첨자는 미확인
-        return Box(a.w + w, top, bot, a.kind, False)
+        r_ = Box(a.w + w, top, bot, a.kind, False)
+        if a.stack == 'sqrt': r_.stack = 'sqrt'  # 첨자 달린 근호도 옆 간격은 근호대로(탐침 σ~= ~ sqrt{x}^2)
+        return r_
     def arg(self, lvl, absorb=False, absorb_op=None):
         t = self.peek()
         if t == '{':
@@ -266,6 +268,10 @@ class Layout:
             if it.kind in ('rel', 'bin') and lvl == 0:
                 left = k > 0 and items[k - 1].kind not in ('rel', 'bin', 'open', 'amp')
                 right = k + 1 < n and items[k + 1].kind not in ('rel', 'bin', 'close')
+                if (it.kind == 'rel' and right and it.post_sp and not it.pre_sp and k > 0
+                        and items[k - 1].kind == 'space' and items[k - 1].stack == 'tilde'
+                        and items[k + 1].pre_sp and items[k + 1].post_sp):
+                    right = False  # ~ 에 붙고 뒤가 빈칸인 관계 기호는 오른쪽 간격 없음(탐침 σ~= ~ x 3455)
                 if it.kind == 'rel':
                     # 관계 기호: 왼쪽 5/36·P, 오른쪽 6/36·P (탐침 x= 1880, =x 1909, x=x 2580)
                     w += (5 / 36 * self.P if left else 0) + (6 / 36 * self.P if right else 0)
@@ -294,7 +300,7 @@ class Layout:
                 elif k > 0 and items[k - 1].kind != 'empty': w += self.P / 9
             if it.stack == 'sqrt':  # 근호 옆 P/12 (탐침 σ~=~sqrt{x} 4568, ~~=C~ sqrt{x} 5405). 여러 줄 근호는 빈칸 뒤 ~ 옆이면 없음(정답지 8번)
                 tall = it.top > 1.3 + 1e-9
-                lft = k > 0 and items[k - 1].stack != 'relsp' and not (tall and items[k - 1].pre_sp)
+                lft = k > 0 and items[k - 1].stack != 'relsp' and not (tall and items[k - 1].pre_sp and not items[k - 1].post_sp)
                 w += self.P / 12 * (lft + (k + 1 < n and not tall))
             if it.kind == 'frac':
                 # 분수·쌓기 옆에 다른 것이 있으면 그쪽에 P/12, 분수끼리 붙으면 사이에 한 번만
