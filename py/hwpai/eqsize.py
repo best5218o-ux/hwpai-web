@@ -313,7 +313,7 @@ class Layout:
                 else:
                     w += self.pad if k + 1 < n else self.P / 9
             if it.kind == 'close' and k not in match:
-                if prev is not None and prev.ital: w += self.P / 18
+                if prev is not None and (prev.ital or (it.stack == 'bigg' and prev.kind == 'space')): w += self.P / 18  # 탐침 x~BIGG ) 1717
                 if k == 0 and it.stack == 'bigg': w += self.P / 9
             if it.kind == 'big' and prev is not None and prev.ital: w += self.P / 18
             if it.kind == 'big' and k + 1 < n and (prev is None or prev.kind == 'close'):
