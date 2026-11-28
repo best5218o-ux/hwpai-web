@@ -31,10 +31,10 @@ def g(S): return int(S / 75 + 0.5)
 def R(x): return int(math.floor(x + 0.5))
 
 class Box:
-    __slots__ = ('w', 'top', 'bot', 'kind', 'ital', 'stack', 'pre_sp', 'post_sp', 'glued')
+    __slots__ = ('w', 'top', 'bot', 'kind', 'ital', 'stack', 'pre_sp', 'post_sp', 'glued', 'scr')
     def __init__(self, w=0.0, top=1.2, bot=0.0, kind='ord', ital=False):
         self.w, self.top, self.bot, self.kind, self.ital, self.stack = w, top, bot, kind, ital, None
-        self.pre_sp = self.post_sp = self.glued = False
+        self.pre_sp = self.post_sp = self.glued = self.scr = False
 
 TOK = re.compile(r'"[^"]*"|[A-Za-z]+|\d|\s+|->|\+-|.', re.S)
 
@@ -147,7 +147,7 @@ class Layout:
         top = a.top + (0.14 * f + max(0.0, sup.top - 1.2) if sup else 0)
         bot = a.bot - (0.2 * f - min(0.0, sub.bot) if sub else 0)
         if sup is not None and sup.top - sup.bot > 1.2 * 0.625 + 1e-9: top += 0  # 큰 위첨자는 미확인
-        r_ = Box(a.w + w, top, bot, a.kind, False)
+        r_ = Box(a.w + w, top, bot, a.kind, False); r_.scr = True  # 첨자 달린 상자
         if a.stack == 'sqrt': r_.stack = 'sqrt'  # 첨자 달린 근호도 옆 간격은 근호대로(탐침 σ~= ~ sqrt{x}^2)
         return r_
     def arg(self, lvl, absorb=False, absorb_op=None):
@@ -222,7 +222,9 @@ class Layout:
             self.skipsp(); nxt = self.take()
             if nxt in ('(', ')', '[', ']', '{', '}'):
                 b = Box(self.glyph(385, lvl), kind='open' if nxt in '([{' else 'close'); b.stack = 'bigg'; return b
-            return Box(self.glyph(SYM.get(nxt, 1000), lvl) + self.P / 9, kind='big')
+            b = Box(self.glyph(SYM.get(nxt, 1000), lvl) + self.P / 9, kind='big')
+            if nxt in ('-', '+'): b.stack = 'biggop'
+            return b
         if t == '~':
             b = Box(self.glyph(500, lvl), kind='space'); b.stack = 'tilde'; return b
         if t == '`': return Box(self.P / 8, kind='space')
@@ -262,6 +264,8 @@ class Layout:
         for k, it in enumerate(items):
             if it.kind == 'open': st.append(k)
             elif it.kind == 'close' and st: o = st.pop(); match[o] = k; match[k] = o
+        def cplx(ci):
+            return items[ci].kind == 'close' and ci in match and match[ci] < ci and any(x.kind == 'big' for x in items[match[ci] + 1:ci])
         for k, it in enumerate(items):
             w += it.w
             top = max(top, it.top); bot = min(bot, it.bot)
@@ -291,6 +295,7 @@ class Layout:
                                 w += 6 / 36 * self.P; items[j].stack = 'relsp'; break
                             if items[j].post_sp: break
                             j += 1
+                elif k > 0 and cplx(k - 1): pass  # 큰 괄호 묶음 뒤 + 는 간격 없음(탐침 {(X_1~…)^2~ +~(X_2~…)^2~ +~…} 21869)
                 elif left and right: w += 2 / 9 * self.P
                 elif left or right: w += self.P / 9  # 탐침 x- 1851, -x 1851
             if it.kind == 'punct' and k + 1 < n: w += self.P / 12
@@ -312,18 +317,33 @@ class Layout:
                 if k in match:
                     c = match[k]; inner = items[k + 1:c]
                     after_sum = k > 0 and items[k - 1].stack == 'sum'  # ∑( … ) 는 여백이 한 단계 작다(탐침 ∑(X_i ~ bigg - ~ A) 6384)
+                    after_close = k > 0 and items[k - 1].kind == 'close'
+                    has_big = any(x.kind == 'big' for x in inner)
+                    has_op = any(x.kind in ('rel', 'bin') for x in inner)
                     if len(inner) == 1 and (inner[0].kind == 'frac' or (inner[0].kind == 'ord' and not inner[0].stack)):
                         w += self.pad + (self.P / 18 if inner[0].ital and not after_sum else 0)
+                    elif has_big and not after_close:
+                        w += self.pad + (self.P / 18 if after_sum else self.pad)  # 탐침 (X_i ~ bigg - ~ A) 5584
+                    elif has_big or has_op:
+                        w += self.pad  # 탐침 (X_1~ bigg -~ m)(X_2~ bigg -~ m) 10759, {(X_1 - m)^2 + …} 17305
                     else:
-                        w += self.pad + (self.P / 18 if after_sum else self.pad)
+                        w += self.pad + 6 / 36 * self.P  # 탐침 (x y) 2442
                 else:
                     w += self.pad if k + 1 < n else self.P / 9
             if it.kind == 'close' and k not in match:
                 if prev is not None and (prev.ital or (it.stack == 'bigg' and prev.kind == 'space')): w += self.P / 18  # 탐침 x~BIGG ) 1717
                 if k == 0 and it.stack == 'bigg': w += self.P / 9
-            if it.kind == 'big' and prev is not None and prev.ital: w += self.P / 18
+            if it.kind == 'big' and prev is not None and (prev.ital or (prev.scr and prev.kind == 'ord' and it.stack == 'biggop')
+                                                          or (it.stack == 'biggop' and prev.kind == 'space' and prev.stack == 'tilde' and not prev.pre_sp and prev.post_sp
+                                                              and (k == 1 or (k + 1 < n and not items[k + 1].pre_sp)))):
+                w += self.P / 18  # 탐침 X_1~ bigg -~ m 4426, x~ bigg -~ y 3484, ~ bigg - ~ 2434
             if it.kind == 'big' and k + 1 < n and (prev is None or prev.kind == 'close'):
-                w += self.P / 9  # 탐침 bigg -~ m 2792, {(X_1~ bigg -~ m)^2~ bigg +~} 8417
+                # 큰 괄호 묶음(안에 bigg 연산자) 바로 뒤면 더하지 않고, 낱글자 괄호 뒤면 P/9+P/18
+                # (탐침 bigg -~ m 2792, (x)^2~ bigg +~(x)^2 6517, {(X_1~…)^2~ bigg +~(X_2~…)^2} 14259)
+                tail = not (k + 2 < n and items[k + 2].kind == 'open')  # 뒤 ~ 다음이 괄호 묶음이 아니면 P/18 더(탐침 {(X_1~…)^2~ bigg +~} 8417)
+                if prev is not None and cplx(k - 1): w += self.P / 18 if tail else 0
+                elif prev is not None: w += self.P / 9 + self.P / 18 + (self.P / 18 if tail else 0)
+                else: w += self.P / 9
             prev = it
         return Box(w, top, bot)
 
