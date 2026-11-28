@@ -31,10 +31,10 @@ def g(S): return int(S / 75 + 0.5)
 def R(x): return int(math.floor(x + 0.5))
 
 class Box:
-    __slots__ = ('w', 'top', 'bot', 'kind', 'ital', 'stack', 'pre_sp', 'post_sp')
+    __slots__ = ('w', 'top', 'bot', 'kind', 'ital', 'stack', 'pre_sp', 'post_sp', 'glued')
     def __init__(self, w=0.0, top=1.2, bot=0.0, kind='ord', ital=False):
         self.w, self.top, self.bot, self.kind, self.ital, self.stack = w, top, bot, kind, ital, None
-        self.pre_sp = self.post_sp = False
+        self.pre_sp = self.post_sp = self.glued = False
 
 TOK = re.compile(r'"[^"]*"|[A-Za-z]+|\d|\s+|->|\+-|.', re.S)
 
@@ -103,6 +103,9 @@ class Layout:
                 if t.lower() == 'atop': fr.stack = rows
                 items.append(fr); chunk = len(items) - 1; brk = False
                 continue
+            if one_chunk and items and (t in (')', ']') or (t in ('bigg', 'BIGG', 'big', 'BIG') and self.i + 1 < len(self.toks)
+                                                             and self.toks[self.i + 1 + (self.toks[self.i + 1] == ' ')] in (')', ']'))):
+                break  # 닫는 괄호는 분모에 들지 않는다(탐침 bigg(x over N~~bigg) 3634)
             isgroup = t == '{'
             if isgroup and one_chunk and items:
                 # 분모·아래 줄 뒤에 바로 오는 { } 는 그 줄 폭에 들어간다(여백 대신 P/9, 높이는 보태지 않음)
@@ -193,7 +196,9 @@ class Layout:
             b.stack = 'tallgroup' if any(x.kind == 'frac' for x in items) else 'group'
             return b
         if t in ('rm', 'it', 'bold', 'RM', 'IT', 'BOLD'):
+            glued = self.i >= 2 and self.toks[self.i - 2] != ' '  # rm 앞에 붙은 것이 있으면 rm 뒤 빈칸은 낱말 구분일 뿐
             items = self.seq('&', lvl, roman=(t.lower() == 'rm'))  # rm 의 범위는 & 에서 끝난다(탐침 rm & x 1517)
+            if items and glued: items[0].pre_sp = False; items[0].glued = True
             b = self.row(items, lvl); b.w += self.pad
             if not items: b.kind = 'empty'
             return b
@@ -269,7 +274,7 @@ class Layout:
                     # 있으면 그 ~ 뒤에 오른쪽 간격을 한 번 더 둔다(탐침 =C~ x 3359, ~~=C~ x 4555, x=C~ sqrt{x} 4793)
                     j = k; bare = False
                     while True:
-                        if items[j].pre_sp or j == 0: bare = True; break
+                        if items[j].pre_sp or j == 0: bare = not items[j].glued; break  # 탐침 σ^2~rm =~ 3426
                         j -= 1
                         if not (items[j].kind == 'space' and items[j].stack == 'tilde'): break
                         if items[j].post_sp: bare = True; break
@@ -311,6 +316,8 @@ class Layout:
                 if prev is not None and prev.ital: w += self.P / 18
                 if k == 0 and it.stack == 'bigg': w += self.P / 9
             if it.kind == 'big' and prev is not None and prev.ital: w += self.P / 18
+            if it.kind == 'big' and k + 1 < n and (prev is None or prev.kind == 'close'):
+                w += self.P / 9  # 탐침 bigg -~ m 2792, {(X_1~ bigg -~ m)^2~ bigg +~} 8417
             prev = it
         return Box(w, top, bot)
 
