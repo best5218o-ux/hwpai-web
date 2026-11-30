@@ -64,8 +64,11 @@ def _setup_modules():
             finally:
                 if up:
                     engines._rm(up)
-            if not r.get("ok") and src and not up and r.get("kind") != "crash":
-                up, upnote = engines._salvage_v3(src)
+            if not r.get("ok") and src and r.get("kind") != "crash" and (not up or engines._is_hml2(src)):
+                up0 = up
+                up, upnote = (None, None) if up0 else engines._salvage_v3(src)
+                if not up:
+                    up, upnote = engines._repair_hml(src)   # 0.9.4: 규격에서 벗어난 HML(끊김·HEAD 없음·모르는 글자 개체)
                 if up:
                     try:
                         r2 = self._once(up, dst, password)

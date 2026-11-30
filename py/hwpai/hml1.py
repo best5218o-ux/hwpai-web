@@ -118,6 +118,7 @@ class _Conv:
         self.cshapes, self.pshapes = {}, {}
         self.n_lost = 0
         self.n_draw = 0
+        self.n_approx = 0      # 자리·크기(와 안의 글)만 옮기고 모양은 사각형 테두리로 둔 개체 수
 
     # ---- 모양 표
     def cshape(self, size=1000, ratio=100, space=0, color=0, fid=None):
@@ -218,12 +219,17 @@ class _Conv:
         if not cells:
             draws = _collect(c, "DRAWOBJECT")
             data = _collect(c, "DATA")
-            if draws and data:
-                shape = self.drawing(data[0], draws[0])
+            caps = [self.paras(cap) for cap in _collect(c, "CAPTION") if cap.text().strip()]
+            if draws:
+                shape = self.drawing(data[0] if data else _N("DATA", {}), draws[0])
                 if shape:
                     # 글상자 안 글은 도형 안(DRAWTEXT)으로 옮겼으므로 뒤에 덧붙이지 않는다(캡션만 남김)
-                    after = [self.paras(cap) for cap in _collect(c, "CAPTION") if cap.text().strip()]
-                    return shape, after
+                    return shape, caps
+            elif data and _int(data[0].a.get("WIDTH")) > 0 and _int(data[0].a.get("HEIGHT")) > 0:
+                # 그림(자료는 문서 꼬리에 따로 있고 그 꼴은 공개 규격·실물로 확인하지 못함): 자리와 크기를 사각형 테두리로 옮긴다
+                ci = _N("DRAWCOMMONINFO", {"WIDTH": data[0].a["WIDTH"], "HEIGHT": data[0].a["HEIGHT"], "LINECOLOR": "8421504", "FACECOLOR": str(0x10000000)})
+                self.n_approx += 1
+                return self._one(data[0].a, _N("DRAWPICTURE", {}), ci, True), caps
             if data or draws:
                 self.n_lost += 1
             return "", after
@@ -232,14 +238,35 @@ class _Conv:
     # ---- 그리기 개체(글상자·선) — HWP 3.0 그림 정보(표 44)·그리기 공통 헤더(표 68·69)와 같은 값이다.
     # 엔진의 3.0 판독기가 한글 2024 정답지로 맞춘 규칙을 그대로 따른다(parser/hwp3: 기준 위치·피함·정렬·선 없음 표식).
     def drawing(self, data: _N, draw: _N) -> str:
-        kinds = [k for k in draw.kids if isinstance(k, _N) and k.name.startswith("DRAW") and k.name not in ("DRAWHEADER",)]
-        if len(kinds) != 1 or kinds[0].name not in ("DRAWTEXTBOX", "DRAWLINE"):
-            return ""                                   # 묶음·다각형 등 — 옮기지 못함(검증서가 알림)
-        body = kinds[0]
-        ci = body.find("DRAWCOMMONINFO") or draw.find("DRAWCOMMONINFO")
-        if ci is None:
-            return ""
-        a = data.a
+        """글상자·선은 그대로 옮긴다. 그 밖의 개체(사각형·타원·다각형 …)와 묶음 안 개체는 하나씩 자리·크기·안의 글을
+        사각형으로 옮기고(n_approx) 검증서가 「모양 확인 필요」로 알린다 — HWPML 1.x 의 이 개체들은 공개 규격·실물이 없다."""
+        skip = ("DRAWHEADER", "DRAWCOMMONINFO", "DRAWROTATION")
+
+        def leaves(n):
+            out = []
+            for k in n.kids:
+                if isinstance(k, _N) and k.name.startswith("DRAW") and k.name not in skip:
+                    inner = leaves(k) if k.name not in ("DRAWTEXTBOX", "DRAWLINE") else []
+                    out.extend(inner if inner else [k])
+            return out
+        kinds = leaves(draw)
+        out = []
+        any_approx = False
+        for body in kinds:
+            ci = body.find("DRAWCOMMONINFO") or draw.find("DRAWCOMMONINFO")
+            if ci is None:
+                if _int(data.a.get("WIDTH")) > 0 and _int(data.a.get("HEIGHT")) > 0:
+                    ci = _N("DRAWCOMMONINFO", {"WIDTH": data.a["WIDTH"], "HEIGHT": data.a["HEIGHT"]})
+                else:
+                    return ""                           # 크기를 알 수 없음 — 옮기지 못함(검증서가 알림)
+            approx = body.name not in ("DRAWTEXTBOX", "DRAWLINE") or len(kinds) > 1
+            any_approx = any_approx or approx
+            out.append(self._one(data.a, body, ci, approx))
+        if any_approx:
+            self.n_approx += 1                          # 개체 묶음(CTRLCODE) 하나에 한 번 센다
+        return "".join(out)
+
+    def _one(self, a: dict, body: _N, ci: _N, approx: bool) -> str:
         _w = lambda v, names, d: names.get(str(v).upper(), _int(v, d)) if v is not None else d
         anchor = _w(a.get("ANCHOR"), {"CHAR": 0, "PARA": 1, "PARAGRAPH": 1, "PAGE": 2, "PAPER": 3}, 1)
         tac = anchor == 0
@@ -256,7 +283,8 @@ class _Conv:
             return (names[-v - 1], 0) if v in (-1, -2, -3) else (names[0], v * 4)
         ha, ho = align(a.get("XPOS"), ("Left", "Right", "Center"))
         va, vo = align(a.get("YPOS"), ("Top", "Bottom", "Center"))
-        w, h = max(_int(ci.a.get("WIDTH")) * 4, 1), max(_int(ci.a.get("HEIGHT")) * 4, 1)
+        w = max(_int(ci.a.get("WIDTH")) * 4, 1)
+        h = max(_int(ci.a.get("HEIGHT")) * 4, 0) or max(w // 2, 400)      # 높이가 없으면 너비의 반
         lc = _int(ci.a.get("LINECOLOR")) & 0xFFFFFFFF
         fc = _int(ci.a.get("FACECOLOR")) & 0xFFFFFFFF
         lw = _int(ci.a.get("LINETHICK", ci.a.get("LINEWIDTH")), 0) * 4
@@ -403,4 +431,5 @@ def to_hml29(data: bytes) -> tuple[bytes, int]:
     """HWPML 1.x 바이트 → (HWPML 2.9 UTF-8 바이트, 옮기지 못한 그림·그리기 개체 수)."""
     conv = _Conv(_tree(_decode(data)))
     xml = conv.convert()
+    to_hml29.last_approx = conv.n_approx        # 자리·크기만 옮긴 개체 수(같은 스레드에서 바로 읽는다)
     return xml.encode("utf-8"), conv.n_lost

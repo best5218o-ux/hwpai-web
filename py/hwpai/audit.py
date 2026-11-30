@@ -1287,4 +1287,10 @@ def write_audit(a: Audit, out_base: str) -> tuple[str, str]:
         json.dump(a.to_dict(), f, ensure_ascii=False, indent=1)
     with open(mp, "w", encoding="utf-8") as f:
         f.write(to_markdown(a) + "\n")
+    try:   # 누구나 한눈에 보는 검증서(같은 내용, 인터넷 없이 열리는 HTML 한 장)
+        from .report_html import audit_html
+        with open(out_base + ".html", "w", encoding="utf-8") as f:
+            f.write(audit_html(a.to_dict()))
+    except Exception:   # 보기용 사본이라 실패해도 판정·md·json 에는 영향이 없다
+        pass
     return jp, mp

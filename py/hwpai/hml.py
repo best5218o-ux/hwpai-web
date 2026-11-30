@@ -292,24 +292,42 @@ def read_hml(path: str, autonum_mark: bool = False) -> Document:
     with open(path, "rb") as f:
         data = f.read()
     from .hml1 import is_hml1, to_hml29
-    hml1_lost = None
+    hml1_lost = hml1_raw = None
+    hml1_approx = 0
     if is_hml1(data[:4096]):
-        data, hml1_lost = to_hml29(data)                # HWPML 1.x(한글 97) → 2.9 꼴로 옮겨 같은 판독기로 읽는다
-    data = _strip_doctype(data)
-    m = re.match(rb'\s*(?:\xef\xbb\xbf)?\s*<\?xml[^>]*?encoding="([^"]+)"[^>]*\?>', data[:300])
-    if m and m.group(1).lower().startswith(b"utf-16") and b"\x00" not in data[:200]:
-        data = data[m.end():]                           # 선언은 UTF-16 인데 실제 바이트는 UTF-8 로 다시 저장된 문서
+        hml1_raw = data
+        data, hml1_lost = to_hml29(data)
+        hml1_approx = getattr(to_hml29, "last_approx", 0)                # HWPML 1.x(한글 97) → 2.9 꼴로 옮겨 같은 판독기로 읽는다
+    fix_notes = []
+    raw = data
     try:
-        root = ET.fromstring(data)
-    except ET.ParseError as e:
-        raise HwpError(f"HML 문서의 XML 이 깨져 있습니다: {e}")
-    if root.tag != "HWPML":
-        raise HwpError("HML(HWPML) 문서가 아닙니다")
+        data = _strip_doctype(data)
+        m = re.match(rb'\s*(?:\xef\xbb\xbf)?\s*<\?xml[^>]*?encoding="([^"]+)"[^>]*\?>', data[:300])
+        if m and m.group(1).lower().startswith(b"utf-16") and b"\x00" not in data[:200]:
+            data = data[m.end():]                           # 선언은 UTF-16 인데 실제 바이트는 UTF-8 로 다시 저장된 문서
+        try:
+            root = ET.fromstring(data)
+        except ET.ParseError as e:
+            raise HwpError(f"HML 문서의 XML 이 깨져 있습니다: {e}")
+        if root.tag != "HWPML":
+            raise HwpError("HML(HWPML) 문서가 아닙니다")
+        if root.find("HEAD") is None:
+            raise HwpError("HML 문서에 HEAD 가 없습니다")
+    except HwpError:
+        if hml1_raw is not None:
+            raise
+        from .hml_repair import repair                      # 규격에서 벗어난 HML — 변환 때와 같은 방법으로 고쳐 읽고 알린다
+        fixed, fix_notes = repair(raw)
+        if not fixed:
+            raise
+        root = ET.fromstring(fixed)
     h = _Hml(root, autonum_mark)
     blocks = h.parse()
+    if fix_notes:
+        h.warnings.append("규격에서 벗어난 HML 원본을 고쳐 읽음(확인 필요) — " + " · ".join(fix_notes))
+    hml1_note = None
     if hml1_lost is not None:
-        h.warnings.append("HWPML 1.x(한글 97) 원본은 2.9 꼴로 옮겨 읽음 — 변환과 같은 옮김 코드를 거치므로 원본과의 독립 대조가 아님"
-                          + (f", 그림·그리기 개체 {hml1_lost}개는 모양을 읽지 못함" if hml1_lost else ""))
+        hml1_note = (hml1_lost, )
     title = ""
     ds = root.find("HEAD/DOCSUMMARY/TITLE")
     if ds is not None and ds.text:
@@ -317,6 +335,21 @@ def read_hml(path: str, autonum_mark: bool = False) -> Document:
     doc = Document(blocks, {"format": "hml", "version": root.get("Version", ""), "sections": len(root.findall("BODY/SECTION")),
                             "preview": "", "title": title}, _images(root, h.bin_names), h.warnings)
     doc.meta["source"] = os.path.basename(path)
+    if hml1_note is not None:
+        # HWPML 1.x 는 2.9 꼴로 옮겨 읽는다(변환과 같은 옮김 코드). 그래서 원본을 다른 코드(hml1check)로 한 번 더 훑어
+        # 글자·표·칸·개체 수가 옮겨 읽은 결과와 같은지 본다. 같으면 독립 대조를 통과한 것이고, 다르면 그 점을 알린다.
+        from .hml1check import compare
+        try:
+            diffs = compare(hml1_raw, doc, hml1_lost + hml1_approx)
+        except Exception as e:
+            diffs = [f"독립 판독 실패({type(e).__name__})"]
+        doc.meta["hml1_independent"] = not diffs
+        if diffs:
+            doc.warnings.append("HWPML 1.x(한글 97) 원본을 옮김 코드와 다른 코드로 다시 읽은 결과가 다름 — " + " · ".join(diffs[:3]))
+        if hml1_approx:
+            doc.warnings.append(f"HWPML 1.x(한글 97) 원본의 그림·그리기 개체 {hml1_approx}개는 자리·크기·안의 글만 옮기고 모양은 사각형 테두리로 둠(모양 확인 필요)")
+        if hml1_lost:
+            doc.warnings.append(f"HWPML 1.x(한글 97) 원본의 그림·그리기 개체 {hml1_lost}개는 옮기지 못함(글상자·선이 아닌 개체)")
     return doc
 
 
@@ -327,11 +360,24 @@ def masterpage_texts(path: str) -> list:
     from .hml1 import is_hml1, to_hml29
     if is_hml1(data[:4096]):
         data = to_hml29(data)[0]
-    data = _strip_doctype(data)
+    try:
+        data = _strip_doctype(data)
+    except HwpError:
+        pass
     m = re.match(rb'\s*(?:\xef\xbb\xbf)?\s*<\?xml[^>]*?encoding="([^"]+)"[^>]*\?>', data[:300])
     if m and m.group(1).lower().startswith(b"utf-16") and b"\x00" not in data[:200]:
         data = data[m.end():]
-    root = ET.fromstring(data)
+    try:
+        root = ET.fromstring(data)
+        if root.find("HEAD") is None:
+            raise ET.ParseError("no HEAD")
+    except ET.ParseError:
+        from .hml_repair import repair
+        with open(path, "rb") as f:
+            fixed, _n = repair(f.read())
+        if not fixed:
+            raise
+        root = ET.fromstring(fixed)
     out = []
     for mp in root.iter("MASTERPAGE"):
         out.append(re.sub(r"\s+", "", "".join((c.text or "") + "".join(d.tail or "" for d in c) for c in mp.iter("CHAR"))))

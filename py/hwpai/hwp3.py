@@ -1130,7 +1130,14 @@ def upconvert_v2(path: str) -> bytes:
     if ver == 300 and cut is None:
         return data
     if cut is not None and not blocks:
-        raise Hwp3Error(f"문서가 첫 문단부터 끊겨 있어 살릴 글이 없습니다({st.get('cut_error')})")
+        # 첫 문단부터 끊긴 2.x: 실패로 두지 않는다 — 문서 정보·요약만 옮긴 빈 3.0 문서(기본 글꼴·스타일 + 빈 문단 하나)를 만들고
+        # 검증서가 「읽힌 문단 0개」로 알린다(끊긴 3.0 문서와 같은 규칙).
+        font = struct.pack("<H", 1) + bytes.fromhex("a177b9a1").ljust(40, b"\0")           # 명조
+        head_body = font * 7 + struct.pack("<H", 1) + bytes.fromhex("a461c8778b69").ljust(20, b"\0") + _V3_CS + _V3_PS
+        head = bytearray(data[:start])
+        head[:23] = SIGNATURES[0]
+        head[ID_LEN + 124] = 0
+        return bytes(head) + head_body + _EMPTY_PARA + _END_PARA + b"\0" * 8
     end = r.p if cut is None else cut
     edits = sorted((e for e in edits if e[0] + e[1] <= end), key=lambda e: e[0])
     out, pos = [], 0
@@ -1300,12 +1307,8 @@ def read_hwp3(path: str, autonum_mark: bool = False, visible: bool = False) -> D
     try:
         blocks, r, st, p = _walk_old(ver, info, body, autonum_mark, visible)
     except Hwp3Error as e:                             # 글꼴·스타일 표에서 끊김 — 본문이 없다
-        if ver != 300:
-            raise
         blocks, r, st = [], _R(b""), {"cut": 0, "cut_error": str(e), "cut_paras": 0}
     if st.get("cut") is not None:
-        if not blocks and ver != 300:
-            raise Hwp3Error(f"문서가 첫 문단부터 끊겨 있습니다({st.get('cut_error')})")
         warnings.append(f"원본이 {len(data):,}바이트에서 끊겨 있습니다({'본문 압축 자료가 끝나기 전' if trunc else '문단 자료 중간'}) — "
                         f"온전히 읽힌 문단 {st.get('cut_paras', len(blocks))}개까지만 대조함(확인 필요)")
     elif trunc:

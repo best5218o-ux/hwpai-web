@@ -85,12 +85,23 @@ def _is_old_hwp(path: str) -> bool:
         return False
 
 
+def is_src(path: str) -> bool:
+    """한글 원본인가 — SRC_EXT 이거나, 옛 확장자(OLD_EXT)이면서 머리 서명이 옛 한글인 파일."""
+    ext = os.path.splitext(path)[1].lower()
+    return ext in SRC_EXT or (ext in OLD_EXT and _is_old_hwp(path))
+
+
+def is_unconverted_src(path: str) -> bool:
+    """HWPX 로 바꿀 원본(이미 HWPX 인 .hwpx·.hwtx 는 뺀다)."""
+    return is_src(path) and os.path.splitext(path)[1].lower() not in (".hwpx", ".hwtx")
+
+
 def scan(src: str, include_hwpx: bool) -> list[str]:
     if os.path.isfile(src):
         return [os.path.basename(src)]
     out = []
     for dp, dns, fns in os.walk(src):
-        dns[:] = sorted(d for d in dns if not d.startswith((".", "_검증서", "_격리")))
+        dns[:] = sorted(d for d in dns if not d.startswith((".", "_검증서", "_격리")) and d != "_원본보관")
         for f in sorted(fns):
             ext = os.path.splitext(f)[1].lower()
             if ext in SRC_EXT or (ext in OLD_EXT and _is_old_hwp(os.path.join(dp, f))):
@@ -505,6 +516,12 @@ def write_summary(outdir: str, s: dict, rows: list[dict]):
                      f"{(r.get('판정_이유') or '')[:120].replace('|', '/')} | {r.get('검증서', '')} |")
     with open(os.path.join(outdir, "요약.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(L) + "\n")
+    try:
+        from .report_html import summary_html
+        with open(os.path.join(outdir, "결과_한눈에.html"), "w", encoding="utf-8") as f:
+            f.write(summary_html(s, rows))
+    except Exception:
+        pass
 
 
 def watch(src: str, outdir: str, interval: float = 30.0, rounds: int | None = None, log=print, auto_purge=None, **kw) -> int:

@@ -182,9 +182,13 @@ class RhwpWasmEngine(Engine):
         finally:
             if up:
                 _rm(up)
-        if not r.get("ok") and src and op is None and not up and r.get("kind") == "engine_error":
+        if not r.get("ok") and src and op is None and r.get("kind") == "engine_error" and (not up or _is_hml2(src)):
             # 0.9.2: 끊기거나 깨진 HWP 3.0 문서 — 온전히 읽히는 문단까지만 살려 다시 변환한다
-            up, upnote = _salvage_v3(src)
+            # 0.9.4: 판 표기만 바꿔 넘긴 HML 2.x(예: 2.8)가 끊겨 있어도 고쳐서 다시 변환한다(종전: 표기를 바꾼 문서는 고치지 않고 실패)
+            up0 = up
+            up, upnote = (None, None) if up0 else _salvage_v3(src)
+            if not up:
+                up, upnote = _repair_hml(src)       # 규격에서 벗어난 HML(끊김·HEAD 없음·모르는 글자 개체)
             if up:
                 try:
                     r2 = self._convert_inner(up, dst, timeout, password, op, text)
@@ -388,6 +392,44 @@ def _hml_version_fix(src: str, head4k: bytes):
     with os.fdopen(fd, "wb") as f:
         f.write(data[:a] + b"2.9" + data[b:])
     return tmp, f"HWPML {ver} 문서를 2.9 표기로 바꿔 변환했습니다(내용은 그대로)"
+
+def _is_hml2(src: str) -> bool:
+    """HWPML 2.x 문서인가(1.x 는 따로 옮기므로 제외)."""
+    try:
+        with open(src, "rb") as f:
+            head = f.read(4096)
+        from ..hml1 import is_hml1
+        return b"<HWPML" in head and not is_hml1(head)
+    except Exception:
+        return False
+
+
+def _repair_hml(src: str):
+    """엔진이 거부한 HML 을 고친 임시 사본으로 만든다. (경로 또는 None, 알림 또는 None)"""
+    try:
+        with open(src, "rb") as f:
+            data = f.read()
+        if b"<HWPML" not in data[:4096] and b"<\x00H\x00W\x00P\x00M\x00L" not in data[:4096]:
+            return None, None
+        from ..hml_repair import repair
+        fixed, notes = repair(data)
+        if not fixed:
+            return None, None
+        import re
+        m = re.search(rb'<HWPML\b[^>]*?\bVersion="([^"]*)"', fixed[:4096])
+        if m:                                   # 엔진이 받는 판 표기로(내용은 그대로)
+            ver = m.group(1).decode("ascii", "replace")
+            if ver not in _HML_ENGINE_VERSIONS and re.fullmatch(r"2\.\d{1,2}", ver):
+                x, y = m.span(1)
+                fixed = fixed[:x] + b"2.9" + fixed[y:]
+    except Exception:
+        return None, None
+    import tempfile
+    fd, tmp = tempfile.mkstemp(prefix="hwpai_hmlfix_", suffix=".hml")
+    with os.fdopen(fd, "wb") as f:
+        f.write(fixed)
+    return tmp, "규격에서 벗어난 HML 을 고쳐 변환했습니다 — " + " · ".join(notes)
+
 
 def _salvage_v3(src: str):
     """끊긴 HWP 3.0 문서를 읽히는 데까지 다시 짜 임시 파일로 만든다. (경로 또는 None, 알림 또는 None)

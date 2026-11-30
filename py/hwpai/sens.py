@@ -258,12 +258,13 @@ def mask_doc(doc, values) -> None:
 
 # ---------------------------------------------------------------- 명령줄
 def _files(path: str) -> list[str]:
+    from .batch import is_src as _is_src
     if os.path.isfile(path):
         return [path]
     out = []
     for dp, dns, fns in os.walk(path):
         dns[:] = sorted(d for d in dns if not d.startswith("."))
-        out += [os.path.join(dp, f) for f in sorted(fns) if f.lower().endswith((".hwp", ".hwpx"))]
+        out += [os.path.join(dp, f) for f in sorted(fns) if _is_src(os.path.join(dp, f))]
     return out
 
 
