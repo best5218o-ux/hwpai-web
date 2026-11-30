@@ -385,12 +385,12 @@
     $('#btnReview').disabled = !S.items.some(i => i.sens && i.sens.items && i.sens.items.length);
     $('#btnReview').textContent = c.wait ? `개인정보 확인 (${c.wait})` : '개인정보 보기';
     $('#btnStart').hidden = !pending().length || !!S.running; $('#btnStart').disabled = !S.ready;
-    const canSettle = ST && ST.supported() && S.rootH && !S.running && S.items.some(i => i.fh && i.row && i.row.판정 === 'PASS' && i.hwpx && !i.settled && /\.hwp$/i.test(i.name));
+    const canSettle = ST && ST.supported() && S.rootH && !S.running && S.items.some(i => i.fh && i.row && i.row.판정 === 'PASS' && i.hwpx && !i.settled && /\.(hwp|hml|hwt|hwtx)$/i.test(i.name));
     $('#settleBar').hidden = !canSettle;
     if (canSettle) {
-      const n = S.items.filter(i => i.fh && i.row && i.row.판정 === 'PASS' && i.hwpx && !i.settled && /\.hwp$/i.test(i.name)).length;
+      const n = S.items.filter(i => i.fh && i.row && i.row.판정 === 'PASS' && i.hwpx && !i.settled && /\.(hwp|hml|hwt|hwtx)$/i.test(i.name)).length;
       $('#settleTitle').textContent = `검증 통과 ${n}개 문서를 바꿀 수 있습니다`;
-      $('#settleDesc').textContent = ` 「${S.rootH.name}」 폴더 안에서 .hwp → .hwpx 로 바뀌고, 원본 .hwp 는 「_원본보관」 폴더로 옮겨집니다(삭제 안 함).`;
+      $('#settleDesc').textContent = ` 「${S.rootH.name}」 폴더 안에서 한글 원본(.hwp·.hml 등) 옆에 같은 이름 .hwpx 가 생기고, 원본은 「_원본보관」 폴더로 옮겨집니다(삭제 안 함).`;
     }
     { const bd = $('#btnDemo'); if (bd && bd.disabled && !S.running && S.items.length && !pending().length) bd.textContent = '✔ 변환 완료 — 아래 결과를 확인하세요'; }
     $('#btnCancel').hidden = !S.running;
@@ -724,7 +724,7 @@ ${(n.log.length || w.length) ? `<pre>${esc(n.log.concat(w).slice(-40).join('\n')
     };
     $('#btnSettle').onclick = async () => {
       const keep = +$('#optKeep').value;   // 기본 30일, 0=계속 보관
-      const items = S.items.filter(i => i.fh && i.row && i.row.판정 === 'PASS' && i.hwpx && !i.settled && /\.hwp$/i.test(i.name));
+      const items = S.items.filter(i => i.fh && i.row && i.row.판정 === 'PASS' && i.hwpx && !i.settled && /\.(hwp|hml|hwt|hwtx)$/i.test(i.name));
       if (!items.length) return;
       const pickArc = $('#optPickArc') && $('#optPickArc').checked;
       if (!confirm(`폴더에 적용: 검증 PASS인 ${items.length}개 문서의 .hwpx 를 원래 자리에 두고, 원본 .hwp 는 ` + (pickArc ? '이어서 고르는 보관 폴더로' : '이 폴더 안의 「_원본보관」 폴더로') + ` 옮깁니다(지워지지 않습니다). 계속할까요?`)) return;

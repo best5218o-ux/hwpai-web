@@ -24,7 +24,7 @@
   async function walk(dh, prefix, out) {
     for await (const [name, h] of dh.entries()) {
       if (h.kind === 'directory') { if (/^(\.|_검증서$|_격리$|_원본보관$)/.test(name)) continue; await walk(h, prefix + name + '/', out); }
-      else if (/\.(hwp|hwpx)$/i.test(name)) out.push({ file: await h.getFile(), path: prefix + name, fh: h, dh });
+      else if (/\.(hwp|hwpx|hml|hwt|hwtx)$/i.test(name)) out.push({ file: await h.getFile(), path: prefix + name, fh: h, dh });
     }
   }
 
@@ -94,14 +94,14 @@
           const r = it.row || {};
           if (r.상태 !== '변환완료' || r.판정 !== 'PASS') { res.msg = '안 함 — 검증 PASS 가 아님'; continue; }
           if (!it.hwpx || !it.fh || !it.dh) { res.msg = '안 함 — 쓰기 허용 폴더로 연 파일이 아님'; continue; }
-          if (!/\.hwp$/i.test(it.name)) { res.msg = '안 함 — .hwp 가 아님'; continue; }
+          if (!/\.(hwp|hml|hwt|hwtx|frm|h20|k20|bak)$/i.test(it.name)) { res.msg = '안 함 — 한글 원본이 아님(.hwpx 는 이미 HWPX)'; continue; }
           const cur = await it.fh.getFile();
           const shaO = await sha(await cur.arrayBuffer());
           if (shaO !== r.원본_SHA256) { res.msg = '안 함 — 변환 뒤 원본이 바뀜(다시 변환 필요)'; continue; }
           const cbuf = await it.hwpx.blob.arrayBuffer();
           const shaC = await sha(cbuf);
           if (shaC !== r.변환본_SHA256) { res.msg = '안 함 — 변환본 SHA-256 불일치'; continue; }
-          const target = it.name.replace(/\.hwp$/i, '') + '.hwpx';
+          const target = it.name.replace(/\.[^.]+$/, '') + '.hwpx';
           if (await exists(it.dh, target)) {
             if ((await readSha(it.dh, target)) !== shaC) { res.msg = '안 함 — 같은 이름 .hwpx 가 이미 있고 내용이 다름(건드리지 않음)'; continue; }
           } else {
