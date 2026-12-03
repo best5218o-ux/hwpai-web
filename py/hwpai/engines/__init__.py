@@ -20,6 +20,8 @@ import os
 import queue
 import shutil
 import subprocess
+# 창 없는 감시(pythonw)에서 일꾼(node·python)을 띄울 때 검은 창이 뜨지 않게 한다
+_NOWIN = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
 import threading
 import time
 
@@ -79,7 +81,7 @@ def find_node() -> str | None:
 
 def _node_major(node: str) -> int:
     try:
-        v = subprocess.run([node, "--version"], capture_output=True, text=True, timeout=20).stdout.strip()
+        v = subprocess.run([node, "--version"], capture_output=True, text=True, timeout=20, **_NOWIN).stdout.strip()
         return int(v.lstrip("v").split(".")[0])
     except Exception:
         return 0
@@ -135,7 +137,7 @@ class RhwpWasmEngine(Engine):
         self.proc = subprocess.Popen([self.node, self.script, self.core], stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                      encoding="utf-8", bufsize=1,
-                                     env=dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8"))   # 일꾼이 파이썬일 때(경량판) 한글 경로를 UTF-8 로 주고받게
+                                     env=dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8"), **_NOWIN)   # 일꾼이 파이썬일 때(경량판) 한글 경로를 UTF-8 로 주고받게
         self.q: queue.Queue = queue.Queue()
         threading.Thread(target=self._pump, args=(self.proc, self.q), daemon=True).start()
         threading.Thread(target=self._drain_err, args=(self.proc,), daemon=True).start()
@@ -296,7 +298,7 @@ class RhwpCliEngine(Engine):
         if not self.bin:
             raise EngineMissing(GUIDE)
         try:
-            out = subprocess.run([self.bin, "--version"], capture_output=True, text=True, timeout=20)
+            out = subprocess.run([self.bin, "--version"], capture_output=True, text=True, timeout=20, **_NOWIN)
             self.version = (out.stdout or out.stderr).strip().split()[-1] if (out.stdout or out.stderr) else "?"
         except Exception:
             self.version = "?"
@@ -310,7 +312,7 @@ class RhwpCliEngine(Engine):
         t0 = time.perf_counter()
         try:
             p = subprocess.run([self.bin, "export-hwpx", src, part], capture_output=True, text=True,
-                               timeout=timeout)
+                               timeout=timeout, **_NOWIN)
         except subprocess.TimeoutExpired:
             _rm(part)
             return {"ok": False, "error": f"시간 한도 {timeout:.0f}초 초과", "kind": "timeout"}
@@ -373,7 +375,7 @@ def _hml_version_fix(src: str, head4k: bytes):
     from ..hml1 import is_hml1, to_hml29
     if is_hml1(head4k):
         with open(src, "rb") as f:
-            xml, lost = to_hml29(f.read())
+            xml, lost = to_hml29(f.read(), src)
         fd, tmp = tempfile.mkstemp(prefix="hwpai_hml1_", suffix=".hml")
         with os.fdopen(fd, "wb") as f:
             f.write(xml)

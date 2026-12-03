@@ -2428,7 +2428,7 @@ def _hml_tables(src):
         data = f.read()
     from .hml1 import is_hml1, to_hml29
     if is_hml1(data[:4096]):
-        data, _lost = to_hml29(data)
+        data, _lost = to_hml29(data, src)
     data = H._strip_doctype(data)
     m = re.match(rb'\s*(?:\xef\xbb\xbf)?\s*<\?xml[^>]*?encoding="([^"]+)"[^>]*\?>', data[:300])
     if m and m.group(1).lower().startswith(b"utf-16") and b"\x00" not in data[:200]:
@@ -2644,7 +2644,7 @@ def _fix_hml1_textbox_valign(src, dst):
         if not is_hml1(head):
             return 0
         with open(src, "rb") as f:
-            x29 = to_hml29(f.read())[0].decode("utf-8")
+            x29 = to_hml29(f.read(), src)[0].decode("utf-8")
     except Exception:
         return 0
     want = [m.group(1).upper() for m in re.finditer(r'<RECTANGLE\b.*?<DRAWTEXT\b.*?<PARALIST\b[^>]*VertAlign="(\w+)"', x29, re.S)]

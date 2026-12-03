@@ -26,7 +26,7 @@ import time
 
 GRADES = ("공개", "민감", "기밀")
 LOG_NAME = "등급_기록.jsonl"
-TOOL_VERSION = "hwpai 0.9.4 · 검증서 판 1.2 · 등급 게이트 3"
+TOOL_VERSION = "hwpai 0.9.5 · 검증서 판 1.2 · 등급 게이트 3"
 POLICIES = ("review", "pii", "pii-strict", "deny")  # review(기본): 개인정보 꼴은 차단이 아니라 「확인 요청」 — 변환은 하고 AI 노출만 확인 뒤에 허용 · 나머지는 이전 「차단형」  # pii(기본): 미표기 문서는 개인정보 미검출(유선·인터넷 전화번호만 있으면 허용) 시 허용 · pii-strict: 유선·인터넷 전화번호도 차단 · deny: 등급 없으면 차단
 EXPOSURE_TOOLS = ("ask", "export_ai")  # AI 에 문서 내용을 보이는 길 — MCP 모드는 전부 노출로 본다
 LOW_RISK = ("일반전화", "인터넷전화")  # 유선·070 전화번호 — 기관이 문서에 공개한 업무 연락처로 본다(pii 정책). 개인 집 전화와 구분 못 함 → 필요하면 pii-strict

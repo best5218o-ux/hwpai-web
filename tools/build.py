@@ -12,7 +12,7 @@ CHUNK = 6291456  # base64 4글자 단위의 배수 — 조각마다 따로 atob 
 
 # 1) py 소스
 extra = {"hwpai/explain.py", "hwpai/hwp3.py", "hwpai/hml.py", "hwpai/hml1.py", "hwpai/eqsize.py",
-         "hwpai/hml1check.py", "hwpai/hml_repair.py", "hwpai/report_html.py"}
+         "hwpai/hml1check.py", "hwpai/hml_repair.py", "hwpai/report_html.py", "hwpai/hml1pic.py"}
 for dirpath, _, files in os.walk(os.path.join(W, "py", "hwpai")):
     for f in files:
         if f.endswith(".py"):

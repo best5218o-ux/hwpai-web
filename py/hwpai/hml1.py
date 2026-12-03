@@ -7,7 +7,8 @@ RMARGIN·INDENT·LSPACE(%)·PSPACE(hunit)) + 행정망 실문서 1건의 태그 
 
 옮기는 것: 쪽 크기·여백, 글꼴 이름(7개 언어), 글자 크기·장평·자간·색, 문단 정렬·여백·들여쓰기·줄 간격·아래 간격,
 표(BOX + CELL 의 HPOSX·HPOSY·HWIDTH·HHEIGHT 로 칸 격자를 다시 짬, 선이 있는 칸은 실선), 캡션·글상자 안 글.
-옮기지 못하는 것(검증서가 알림): 그림 자료(DATA), 그리기 개체의 모양, 진하게·밑줄 같은 글자 속성.
+그림: 문서 꼬리(INFOBLOCK)에 든 그림과 문서 옆 그림 파일(특허청 전자출원 HML 꼴)을 찾아 그대로 넣는다(hml1pic).
+옮기지 못하는 것(검증서가 알림): 찾지 못한 그림, 글상자·선이 아닌 그리기 개체의 모양, 진하게·밑줄 같은 글자 속성.
 """
 from __future__ import annotations
 
@@ -104,6 +105,11 @@ def _tree(text: str) -> _N:
     return root
 
 
+def _is_pic(a: dict) -> bool:
+    """그리기(TYPE 3)가 아닌 그림 DATA 인가."""
+    return str(a.get("TYPE", "")).strip() != "3"
+
+
 def _int(v, d=0):
     try:
         return int(str(v).strip())
@@ -112,8 +118,12 @@ def _int(v, d=0):
 
 
 class _Conv:
-    def __init__(self, root: _N):
+    def __init__(self, root: _N, pics=None):
         self.root = root
+        self.pics = pics
+        self.bins = []          # 넣은 그림 [(꼴, 바이트)] — BINITEM 순번 = 차례 + 1
+        self.n_pic = 0          # 실제 그림으로 넣은 수
+        self.n_pic_miss = 0     # 그림 자료를 찾지 못해 자리만 둔 수
         self.fonts = {lang: [] for _t, lang in _LANG}
         self.cshapes, self.pshapes = {}, {}
         self.n_lost = 0
@@ -225,10 +235,15 @@ class _Conv:
                 if shape:
                     # 글상자 안 글은 도형 안(DRAWTEXT)으로 옮겼으므로 뒤에 덧붙이지 않는다(캡션만 남김)
                     return shape, caps
-            elif data and _int(data[0].a.get("WIDTH")) > 0 and _int(data[0].a.get("HEIGHT")) > 0:
-                # 그림(자료는 문서 꼬리에 따로 있고 그 꼴은 공개 규격·실물로 확인하지 못함): 자리와 크기를 사각형 테두리로 옮긴다
+            elif data and _is_pic(data[0].a):
+                pic = self.picture(data[0].a)
+                if pic:
+                    return pic, caps
+            if not draws and data and _int(data[0].a.get("WIDTH")) > 0 and _int(data[0].a.get("HEIGHT")) > 0:
+                # 그림 자료를 찾지 못함(문서 안에도 옆 파일에도 없음): 자리와 크기를 사각형 테두리로 옮기고 알린다
                 ci = _N("DRAWCOMMONINFO", {"WIDTH": data[0].a["WIDTH"], "HEIGHT": data[0].a["HEIGHT"], "LINECOLOR": "8421504", "FACECOLOR": str(0x10000000)})
                 self.n_approx += 1
+                self.n_pic_miss += 1
                 return self._one(data[0].a, _N("DRAWPICTURE", {}), ci, True), caps
             if data or draws:
                 self.n_lost += 1
@@ -266,9 +281,43 @@ class _Conv:
             self.n_approx += 1                          # 개체 묶음(CTRLCODE) 하나에 한 번 센다
         return "".join(out)
 
-    def _one(self, a: dict, body: _N, ci: _N, approx: bool) -> str:
+    # ---- 그림
+    def picture(self, a: dict) -> str:
+        """그림 자료를 찾으면 HWPML 2.9 PICTURE 로 넣는다. 못 찾으면 빈 문자열(부르는 쪽이 자리만 둔다)."""
+        got = self.pics.get(a) if self.pics is not None else None
+        if not got:
+            return ""
+        k, b, px, _where = got
+        W, H = _int(a.get("WIDTH")), _int(a.get("HEIGHT"))
+        W2, H2 = _int(a.get("W2")), _int(a.get("H2"))
+        if W2 > 0 and H2 > 0:                       # 특허청 HML: w2·h2 는 포인트(1pt = 100 HWPUNIT)
+            w, h = W2 * 100, H2 * 100
+        elif px and W > 0 and H > 0 and abs(W - px[0]) <= 1 and abs(H - px[1]) <= 1:
+            w, h = W * 75, H * 75                   # 화면 점(96dpi) 그대로 적은 꼴
+        elif W > 0 and H > 0:
+            w, h = W * 4, H * 4                     # 한글 97 hunit(1/1800인치)
+        elif px:
+            w, h = px[0] * 75, px[1] * 75
+        else:
+            return ""
+        self.bins.append((k, b))
+        self.n_pic += 1
+        pw, ph = ((px[0] * 75, px[1] * 75) if px else (w, h))
+        so, comp = self._frame(a, w, h)
+        comp = comp.replace("<SHAPECOMPONENT ", f'<SHAPECOMPONENT CurHeight="{h}" CurWidth="{w}" ', 1)
+        return (f'<PICTURE Reverse="false">{so}{comp}'
+                f'<IMAGERECT X0="0" X1="{w}" X2="{w}" X3="0" Y0="0" Y1="0" Y2="{h}" Y3="{h}"/>'
+                f'<IMAGECLIP Bottom="{h}" Left="0" Right="{w}" Top="0"/>'
+                '<INSIDEMARGIN Bottom="0" Left="0" Right="0" Top="0"/>'
+                f'<IMAGEDIM Height="{ph}" Width="{pw}"/>'
+                f'<IMAGE Alpha="0" BinItem="{len(self.bins)}" Bright="0" Contrast="0" Effect="RealPic"/><EFFECTS/></PICTURE>')
+
+    def _frame(self, a: dict, w: int, h: int, flow_default: int = 2):
+        """개체 자리(SHAPEOBJECT)와 모양 틀(SHAPECOMPONENT). 표 44 그림 정보의 기준·피함·정렬 규칙."""
         _w = lambda v, names, d: names.get(str(v).upper(), _int(v, d)) if v is not None else d
-        anchor = _w(a.get("ANCHOR"), {"CHAR": 0, "PARA": 1, "PARAGRAPH": 1, "PAGE": 2, "PAPER": 3}, 1)
+        # 기준 위치가 적히지 않은 그림(특허청 HML 의 글 사이 그림)은 글자처럼 다룬다
+        anchor = _w(a.get("ANCHOR"), {"CHAR": 0, "PARA": 1, "PARAGRAPH": 1, "PAGE": 2, "PAPER": 3},
+                    0 if (a.get("ANCHOR") is None and _is_pic(a) and any(k in a for k in ("NAME", "ALIGN", "W2"))) else 1)
         tac = anchor == 0
         horz, vert = {2: ("Page", "Page"), 3: ("Paper", "Paper")}.get(anchor, ("Column", "Para"))
         flow = anchor == 1
@@ -283,12 +332,6 @@ class _Conv:
             return (names[-v - 1], 0) if v in (-1, -2, -3) else (names[0], v * 4)
         ha, ho = align(a.get("XPOS"), ("Left", "Right", "Center"))
         va, vo = align(a.get("YPOS"), ("Top", "Bottom", "Center"))
-        w = max(_int(ci.a.get("WIDTH")) * 4, 1)
-        h = max(_int(ci.a.get("HEIGHT")) * 4, 0) or max(w // 2, 400)      # 높이가 없으면 너비의 반
-        lc = _int(ci.a.get("LINECOLOR")) & 0xFFFFFFFF
-        fc = _int(ci.a.get("FACECOLOR")) & 0xFFFFFFFF
-        lw = _int(ci.a.get("LINETHICK", ci.a.get("LINEWIDTH")), 0) * 4
-        no_line = lc == 0x10000000
         so = (f'<SHAPEOBJECT InstId="{1000 + self.n_draw}" Lock="false" NumberingType="Figure" TextWrap="{wrap}" ZOrder="{self.n_draw}">'
               f'<SIZE Height="{h}" HeightRelTo="Absolute" Protect="false" Width="{w}" WidthRelTo="Absolute"/>'
               f'<POSITION AffectLSpacing="false" AllowOverlap="{str(flow).lower()}" FlowWithText="{str(flow).lower()}" HoldAnchorAndSO="false"'
@@ -299,8 +342,18 @@ class _Conv:
                 '<ROTATIONINFO Angle="0" CenterX="0" CenterY="0"/><RENDERINGINFO>'
                 + "".join(f'<{m} E1="1.00000" E2="0.00000" E3="0.00000" E4="0.00000" E5="1.00000" E6="0.00000"/>' for m in ("TRANSMATRIX", "SCAMATRIX", "ROTMATRIX"))
                 + '</RENDERINGINFO></SHAPECOMPONENT>')
-        line = "" if no_line else f'<LINESHAPE Alpha="0" EndCap="Flat" Style="Solid" Width="{max(lw, 12)}" Color="{lc & 0xFFFFFF}"/>'
         self.n_draw += 1
+        return so, comp
+
+    def _one(self, a: dict, body: _N, ci: _N, approx: bool) -> str:
+        w = max(_int(ci.a.get("WIDTH")) * 4, 1)
+        h = max(_int(ci.a.get("HEIGHT")) * 4, 0) or max(w // 2, 400)      # 높이가 없으면 너비의 반
+        so, comp = self._frame(a, w, h)
+        lc = _int(ci.a.get("LINECOLOR")) & 0xFFFFFFFF
+        fc = _int(ci.a.get("FACECOLOR")) & 0xFFFFFFFF
+        lw = _int(ci.a.get("LINETHICK", ci.a.get("LINEWIDTH")), 0) * 4
+        no_line = lc == 0x10000000
+        line = "" if no_line else f'<LINESHAPE Alpha="0" EndCap="Flat" Style="Solid" Width="{max(lw, 12)}" Color="{lc & 0xFFFFFF}"/>'
         if body.name == "DRAWLINE":
             x1, y1 = (0, h) if _int(body.a.get("FLIP", 0)) & 2 else (0, 0)
             return (f'<LINE EndX="{w}" EndY="{h - y1}" IsReverseHV="false" StartX="{x1}" StartY="{y1}">{so}<DRAWINGOBJECT>{comp}{line}</DRAWINGOBJECT></LINE>')
@@ -318,9 +371,19 @@ class _Conv:
 
     def table(self, cells, box):
         geo = []
+        kipo = any("CWIDTH" in c.a for c in cells)
         for cell in cells:
-            x, y = _int(cell.a.get("HPOSX")) * 4, _int(cell.a.get("HPOSY")) * 4
-            w, h = max(_int(cell.a.get("HWIDTH")) * 4, 1), max(_int(cell.a.get("HHEIGHT")) * 4, 1)
+            if kipo:
+                # 특허청 전자출원 HML: CSTART·CWIDTH 는 1/1440인치(×5 = HWPUNIT), 행은 ROWBEGIN·ROWSPAN 차례만 적힘
+                # (높이는 글에 맞춰 늘어나므로 한 행을 12pt 한 줄 높이 1800 으로 잡는다). MERGECONT 칸은 위 칸의 세로 합침이 덮는 자리라 뺀다.
+                if _int(cell.a.get("MERGECONT")):
+                    continue
+                x, w = _int(cell.a.get("CSTART")) * 5, max(_int(cell.a.get("CWIDTH")) * 5, 1)
+                r = max(_int(cell.a.get("ROWBEGIN"), 1), 1)
+                y, h = (r - 1) * 1800, max(_int(cell.a.get("ROWSPAN"), 1), 1) * 1800
+            else:
+                x, y = _int(cell.a.get("HPOSX")) * 4, _int(cell.a.get("HPOSY")) * 4
+                w, h = max(_int(cell.a.get("HWIDTH")) * 4, 1), max(_int(cell.a.get("HHEIGHT")) * 4, 1)
             geo.append((x, y, w, h, cell))
 
         def edges(vals):
@@ -339,7 +402,7 @@ class _Conv:
         for x, y, w, h, cell in geo:
             c0, r0 = idx(xs, x), idx(ys, y)
             c1, r1 = max(idx(xs, x + w), c0 + 1), max(idx(ys, y + h), r0 + 1)
-            line = any(_int(cell.a.get(k)) for k in ("LLINE", "RLINE", "TLINE", "BLINE"))
+            line = kipo or any(_int(cell.a.get(k)) for k in ("LLINE", "RLINE", "TLINE", "BLINE"))
             rows.setdefault(r0, []).append(
                 f'<CELL ColAddr="{c0}" RowAddr="{r0}" ColSpan="{c1 - c0}" RowSpan="{r1 - r0}" Width="{w}" Height="{h}"'
                 f' BorderFill="{2 if line else 1}"><PARALIST>{self.paras(cell)}</PARALIST></CELL>')
@@ -398,16 +461,25 @@ class _Conv:
         bf = ('<BORDERFILLLIST Count="2"><BORDERFILL Id="1"/><BORDERFILL Id="2">'
               '<LEFTBORDER Type="Solid" Width="0.12mm"/><RIGHTBORDER Type="Solid" Width="0.12mm"/>'
               '<TOPBORDER Type="Solid" Width="0.12mm"/><BOTTOMBORDER Type="Solid" Width="0.12mm"/></BORDERFILL></BORDERFILLLIST>')
+        binlist = store = ""
+        if self.bins:
+            import base64
+            binlist = (f'<BINDATALIST Count="{len(self.bins)}">'
+                       + "".join(f'<BINITEM BinData="{i}" Format="{k}" Type="Embedding"/>' for i, (k, _b) in enumerate(self.bins, 1))
+                       + "</BINDATALIST>")
+            store = ("<BINDATASTORAGE>" + "".join(
+                f'<BINDATA Compress="false" Encoding="Base64" Id="{i}" Size="{len(b)}">{base64.b64encode(b).decode("ascii")}</BINDATA>'
+                for i, (_k, b) in enumerate(self.bins, 1)) + "</BINDATASTORAGE>")
         title = ""
         sm = head.find("SUMMATION")
         if sm is not None and sm.find("TITLE") is not None:
             title = f'<DOCSUMMARY><TITLE>{_esc(sm.find("TITLE").text().strip())}</TITLE></DOCSUMMARY>'
         return ('<?xml version="1.0" encoding="UTF-8"?><HWPML Style="embed" SubVersion="9.0.0.0" Version="2.9">'
-                f'<HEAD SecCnt="1">{title}<DOCSETTING><BEGINNUMBER Page="1"/></DOCSETTING><MAPPINGTABLE>'
+                f'<HEAD SecCnt="1">{title}<DOCSETTING><BEGINNUMBER Page="1"/></DOCSETTING><MAPPINGTABLE>{binlist}'
                 f'<FACENAMELIST>{faces}</FACENAMELIST>{bf}<CHARSHAPELIST Count="{len(cs)}">{"".join(cs)}</CHARSHAPELIST>'
                 f'<PARASHAPELIST Count="{len(ps)}">{"".join(ps)}</PARASHAPELIST>'
                 '<STYLELIST Count="1"><STYLE CharShape="0" EngName="Normal" Id="0" Name="바탕글" NextStyle="0" ParaShape="0" Type="Para"/></STYLELIST>'
-                f'</MAPPINGTABLE></HEAD><BODY><SECTION Id="0">{"".join(pxml)}</SECTION></BODY><TAIL></TAIL></HWPML>')
+                f'</MAPPINGTABLE></HEAD><BODY><SECTION Id="0">{"".join(pxml)}</SECTION></BODY><TAIL>{store}</TAIL></HWPML>')
 
 
 def _collect(n: _N, name: str):
@@ -427,9 +499,16 @@ def _wrap_char(x: str) -> str:
     return "".join(f"<CHAR>{p}</CHAR>" for p in parts if p)
 
 
-def to_hml29(data: bytes) -> tuple[bytes, int]:
-    """HWPML 1.x 바이트 → (HWPML 2.9 UTF-8 바이트, 옮기지 못한 그림·그리기 개체 수)."""
-    conv = _Conv(_tree(_decode(data)))
+def to_hml29(data: bytes, src: str | None = None) -> tuple[bytes, int]:
+    """HWPML 1.x 바이트 → (HWPML 2.9 UTF-8 바이트, 옮기지 못한 그림·그리기 개체 수).
+    src(원본 경로)를 주면 문서 옆에 둔 그림 파일도 찾아 넣는다. 꼬리(TAIL)의 그림 자료는 늘 찾는다."""
+    from .hml1pic import Pictures
+    pics = Pictures(data, src)
+    # 문서 꼬리(</BODY> 뒤 TAIL)의 그림 바이트는 글로 풀지 않는다. 특허청 HML 의 문단 안 <tail> 은 본문이라 둔다
+    eb = re.search(rb"</BODY\s*>", data, re.I)
+    cut = re.compile(rb"<TAIL\b", re.I).search(data, eb.end()) if eb else None
+    conv = _Conv(_tree(_decode(data[:cut.start()] if cut else data)), pics)
     xml = conv.convert()
     to_hml29.last_approx = conv.n_approx        # 자리·크기만 옮긴 개체 수(같은 스레드에서 바로 읽는다)
+    to_hml29.last_pics = (conv.n_pic, conv.n_pic_miss, list(pics.misses))
     return xml.encode("utf-8"), conv.n_lost

@@ -294,10 +294,12 @@ def read_hml(path: str, autonum_mark: bool = False) -> Document:
     from .hml1 import is_hml1, to_hml29
     hml1_lost = hml1_raw = None
     hml1_approx = 0
+    hml1_pics = (0, 0, [])
     if is_hml1(data[:4096]):
         hml1_raw = data
-        data, hml1_lost = to_hml29(data)
+        data, hml1_lost = to_hml29(data, path)
         hml1_approx = getattr(to_hml29, "last_approx", 0)                # HWPML 1.x(한글 97) → 2.9 꼴로 옮겨 같은 판독기로 읽는다
+        hml1_pics = getattr(to_hml29, "last_pics", (0, 0, []))
     fix_notes = []
     raw = data
     try:
@@ -340,14 +342,19 @@ def read_hml(path: str, autonum_mark: bool = False) -> Document:
         # 글자·표·칸·개체 수가 옮겨 읽은 결과와 같은지 본다. 같으면 독립 대조를 통과한 것이고, 다르면 그 점을 알린다.
         from .hml1check import compare
         try:
-            diffs = compare(hml1_raw, doc, hml1_lost + hml1_approx)
+            diffs = compare(hml1_raw, doc, hml1_lost + hml1_approx, path, hml1_pics[:2])
         except Exception as e:
             diffs = [f"독립 판독 실패({type(e).__name__})"]
         doc.meta["hml1_independent"] = not diffs
         if diffs:
             doc.warnings.append("HWPML 1.x(한글 97) 원본을 옮김 코드와 다른 코드로 다시 읽은 결과가 다름 — " + " · ".join(diffs[:3]))
-        if hml1_approx:
-            doc.warnings.append(f"HWPML 1.x(한글 97) 원본의 그림·그리기 개체 {hml1_approx}개는 자리·크기·안의 글만 옮기고 모양은 사각형 테두리로 둠(모양 확인 필요)")
+        n_shape = hml1_approx - hml1_pics[1]
+        if hml1_pics[1]:
+            miss = ", ".join(hml1_pics[2][:5]) + (" 외" if len(hml1_pics[2]) > 5 else "")
+            doc.warnings.append(f"HWPML 1.x(한글 97) 원본의 그림 {hml1_pics[1]}개는 그림 자료를 찾지 못해 자리·크기만 사각형으로 둠"
+                                f"(찾은 이름: {miss} — 그 그림 파일을 HML 과 같은 폴더에 두고 다시 변환하면 들어감)")
+        if n_shape > 0:
+            doc.warnings.append(f"HWPML 1.x(한글 97) 원본의 그리기 개체 {n_shape}개는 자리·크기·안의 글만 옮기고 모양은 사각형 테두리로 둠(모양 확인 필요)")
         if hml1_lost:
             doc.warnings.append(f"HWPML 1.x(한글 97) 원본의 그림·그리기 개체 {hml1_lost}개는 옮기지 못함(글상자·선이 아닌 개체)")
     return doc
@@ -359,7 +366,7 @@ def masterpage_texts(path: str) -> list:
         data = f.read()
     from .hml1 import is_hml1, to_hml29
     if is_hml1(data[:4096]):
-        data = to_hml29(data)[0]
+        data = to_hml29(data, path)[0]
     try:
         data = _strip_doctype(data)
     except HwpError:
