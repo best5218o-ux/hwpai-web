@@ -14,6 +14,16 @@ import collections
 import html
 import re
 
+# 한컴 HML 1.x 필터(EtcDocGroup.DFT)가 쓰는 그리기 개체 요소 — 모양까지 옮기는 것 / 개체의 부속 / 16진 덤프
+_KNOWN = {"DRAWTEXTBOX", "DRAWLINE", "DRAWQUADRANGLE", "DRAWRECT", "DRAWELLIPSE", "DRAWELLIPSE2", "DRAWARC", "DRAWARC2", "DRAWPOLYGON", "DRAWCURVE",
+          "DRAWCURVE2", "DRAWCONTAINER"}
+_PARTS = {"DRAWHEADER", "DRAWCOMMONINFO", "DRAWROTATION", "DRAWGRADATION", "DRAWBITMAP", "DRAWBITMAPDUMP", "DRAWTEXT"}
+_DUMPS = {"DUMPCODE", "IMAGEDUMP", "DRAWBITMAPDUMP", "STREAM"}
+def _sized(tag: str) -> bool:
+    """크기(WIDTH·HEIGHT 가운데 하나라도 0 보다 큼)가 적힌 꼬리표인가 — 크기를 모르는 개체는 옮길 수 없다."""
+    return any(int(v) > 0 for v in re.findall(r'\b(?:WIDTH|HEIGHT)\s*=\s*"?\s*(\d+)', tag, re.I))
+
+
 _TOK = re.compile(r"<!--.*?-->|<![^>]*>|<\?.*?\?>|<(/?)([A-Za-z][A-Za-z0-9]*)[^<>]*>", re.S)
 
 
@@ -27,25 +37,31 @@ def scan(data: bytes) -> dict:
     if b1:
         body = body[:b1.start()]
     chars = collections.Counter()
-    ctl = []            # 열린 CTRLCODE 마다 [칸 수, 글상자, 선, 그 밖의 DRAW 종류, DATA 수, DRAWOBJECT 수, 그림 DATA 이름]
-    out = {"tables": 0, "cells": 0, "textboxes": 0, "lines": 0, "unsupported": 0, "pictures": 0, "pic_names": []}
+    ctl = []            # 열린 CTRLCODE 마다 [칸 수, 아는 도형 수, 모르는 도형 수, DATA 수, DRAWOBJECT 수, 그림 DATA 이름, 도형 이름들]
+    out = {"tables": 0, "cells": 0, "textboxes": 0, "lines": 0, "unsupported": 0, "pictures": 0, "pic_names": [],
+           "shapes": collections.Counter()}
     pos = 0
+    dump = 0            # 16진 덤프(점·그림·OLE 바이트) 안 — 글자가 아니다
 
     def take(s):
+        if dump:
+            return
         for ch in html.unescape(s):
             if not ch.isspace():
                 chars[ch] += 1
 
     def close(c):
-        cells, tb, ln, other, ndata, ndraw, pname = c
+        cells, known, unknown, ndata, ndraw, pname, kinds, sized = c
         if not cells and not ndraw and pname is not None:
             out["pictures"] += 1
             out["pic_names"].append(pname)
         elif cells:
             out["tables"] += 1
             out["cells"] += cells
-        elif ndraw and (tb + ln + other) == 1 and other == 0:
-            out["textboxes" if tb else "lines"] += 1
+        elif ndraw and known and not unknown and sized:
+            out["shapes"].update(kinds)
+            out["textboxes"] += kinds.count("DRAWTEXTBOX")
+            out["lines"] += kinds.count("DRAWLINE")
         elif ndata or ndraw:
             out["unsupported"] += 1
 
@@ -56,36 +72,37 @@ def scan(data: bytes) -> dict:
         if t.group(2) is None:
             continue
         name, end = t.group(2).upper(), bool(t.group(1))
+        if name in _DUMPS:
+            dump = max(dump - 1, 0) if end else dump + 1
+            continue
         if name == "CTRLCODE":
             if end:
                 if ctl:
                     close(ctl.pop())
             else:
-                ctl.append([0, 0, 0, 0, 0, 0, None])
+                ctl.append([0, 0, 0, 0, 0, None, [], False])
         elif ctl and not end:
             c = ctl[-1]
             if name == "CELL":
                 if not re.search(r'\bMERGECONT\s*=\s*"?\s*1', t.group(0), re.I):     # 세로 합침이 덮는 칸(특허청 HML)은 칸이 아니다
                     c[0] += 1
-            elif name == "DRAWTEXTBOX":
-                c[1] += 1
-            elif name == "DRAWLINE":
-                c[2] += 1
             elif name == "DATA":
-                c[4] += 1
+                c[3] += 1
                 tag = t.group(0)
+                c[7] = c[7] or _sized(tag)
                 ty = re.search(r'\bTYPE\s*=\s*"?\s*(\d+)', tag, re.I)
                 if not ty or ty.group(1) != "3":
                     nm = re.search(r'\b(?:NAME|FILENAME|FILE|PATH|PICNAME|SRC|LINK|HREF)\s*=\s*(?:"([^"]*)"|([^\s>]+))', tag, re.I)
-                    c[6] = (nm.group(1) if nm and nm.group(1) is not None else nm.group(2) if nm else "")
+                    c[5] = (nm.group(1) if nm and nm.group(1) is not None else nm.group(2) if nm else "")
             elif name == "DRAWOBJECT":
-                c[5] += 1
-            elif name.startswith("DRAW") and name not in ("DRAWHEADER", "DRAWCOMMONINFO", "DRAWROTATION"):
-                c[3] += 1
-    if pos < len(body):
-        take(body[pos:])
-    while ctl:
-        close(ctl.pop())
+                c[4] += 1
+            elif name == "DRAWCOMMONINFO":
+                c[7] = c[7] or _sized(t.group(0))
+            elif name in _KNOWN:
+                c[1] += 1
+                c[6].append(name)
+            elif name.startswith("DRAW") and name not in _PARTS:
+                c[2] += 1
     out["chars"] = chars
     return out
 
@@ -125,6 +142,17 @@ def _pic_hashes(data: bytes, names: list, src: str | None) -> set:
                     break
         if len(blob) == n:
             add(blob[32:])
+    for m in re.finditer(rb'<IMAGEDUMP\b[^>]*?SIZE\s*=\s*"?(\d+)"?[^>]*>', data, re.I):
+        n = int(m.group(1))
+        e = re.compile(rb"</IMAGEDUMP", re.I).search(data, m.end())
+        h = re.sub(rb"[^0-9A-Fa-f]", b"", data[m.end():e.start() if e else len(data)])
+        try:
+            b = binascii.unhexlify(h[: len(h) // 2 * 2])
+        except (binascii.Error, ValueError):
+            continue
+        if len(b) == n and n:
+            magic = (b"\xff\xd8\xff", b"\x89PNG", b"GIF8", b"BM", b"\xd7\xcd\xc6\x9a", b"\x01\x00\x09\x00", b"II*\x00", b"MM\x00*", b"\x0a")
+            add(b[32:] if (not b.startswith(magic) and b[32:].startswith(magic)) else b)
     if src:
         d = os.path.dirname(os.path.abspath(src))
         try:

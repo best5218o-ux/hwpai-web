@@ -2294,6 +2294,9 @@ def _apply_all(src, dst):
         n = _fix_hml1_textbox_valign(src, dst)
         if n:
             notes.append(f"한글 97 HML 글상자 {n}개의 글 세로 정렬을 원본 값(표 69 bit4)으로 맞춤(C131)")
+        n = _fix_hml1_shapes(src, dst)
+        if n:
+            notes.append(f"한글 97 HML 그리기 개체 {n}개의 묶음 안 자리·회전·그러데이션·화살표를 HWP 3.0 과 같은 꼴로 덧입힘")
     if os.environ.get("HWPAI_TBLADDR", "1") == "1":
         n = _fix_table_addr_range(dst)
         if n:
@@ -2666,4 +2669,130 @@ def _fix_hml1_textbox_valign(src, dst):
         out.append(x[last:])
         return "".join(out)
     _rewrite_parts(dst, fn, names_re=r"Contents/section\d+\.xml")
+    return k[0]
+
+
+def _fix_hml1_shapes(src, dst):
+    """한글 97 HML(HWPML 1.x)의 그리기 개체 가운데 엔진 HML 판독기가 받지 않는 값을 변환 HWPX 에 덧입힌다(문서 차례대로).
+    엔진이 같은 개체를 HWP 3.0 에서 옮길 때(parser/hwp3/drawing)와 같은 꼴이 되게:
+      - 묶음 안 개체: groupLevel 과, 그림 틀 기준 절대 자리(표 68 절대 위치 ×4)를 transMatrix 이동값으로 + 단계마다 sca/rot 쌍
+      - 회전·기울임: 표 70 평행사변형 세 점 → scaMatrix(전체 아핀)·transMatrix 이동
+      - 그러데이션(표 71) → hc:gradation, 시작·끝 화살표(표 69) → lineShape head/tail
+    개체 수가 옮김 기록과 다르면 아무것도 고치지 않는다. 고친 개체 수."""
+    import re
+    try:
+        with open(src, "rb") as f:
+            head = f.read(4096)
+        from .hml1 import is_hml1, to_hml29
+        if not is_hml1(head):
+            return 0
+        with open(src, "rb") as f:
+            to_hml29(f.read(), src)
+        extras = list(getattr(to_hml29, "last_extras", []) or [])
+    except Exception:
+        return 0
+    if not any(e.get("level") or e.get("rot") or e.get("grad") or e.get("arrow") or e.get("flip") or e.get("ratio")
+               or e.get("bitmap") for e in extras):
+        return 0
+    try:                                             # 그림 무늬 채우기가 가리킬 그림 항목(엔진은 BINDATA n 을 imagen 으로 싣는다)
+        import zipfile
+        with zipfile.ZipFile(dst) as z:
+            ids = set(re.findall(r'<opf:item id="([^"]+)"', z.read("Contents/content.hpf").decode("utf-8", "ignore")))
+    except Exception:
+        ids = set()
+    start = re.compile(r"<hp:(rect|ellipse|arc|polygon|curve|line|container)\b[^>]*>")
+    num = lambda v: ("%d" % v) if float(v).is_integer() else ("%.7g" % v)
+    col = lambda c: "#%02X%02X%02X" % (c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF)
+    arrow = {1: "ARROW", 2: "SPEAR", 3: "CONCAVE_ARROW", 4: ("FILLED_DIAMOND", "EMPTY_DIAMOND"),
+             5: ("FILLED_CIRCLE", "EMPTY_CIRCLE"), 6: ("FILLED_BOX", "EMPTY_BOX")}
+
+    def astyle(v, fill):
+        x = arrow.get(v, "NORMAL")
+        return x if isinstance(x, str) else x[0 if fill else 1]
+    k = [0]
+
+    def fn(n, x):
+        found = list(start.finditer(x))
+        if len(found) != len(extras) or any(m.group(1) != (e.get("tag") or m.group(1)) for m, e in zip(found, extras)):
+            return x
+        edits = []          # (시작, 끝, 새 글)
+        for i, (m, e) in enumerate(zip(found, extras)):
+            lvl = int(e.get("level") or 0)
+            rot, grad, arr, flip, ratio = e.get("rot"), e.get("grad"), e.get("arrow"), e.get("flip"), e.get("ratio")
+            bmp = e.get("bitmap") if (e.get("bitmap") or {}).get("bin") and f'image{e["bitmap"]["bin"]}' in ids else None
+            if not (lvl or rot or grad or arr or flip or ratio or bmp):
+                continue
+            nxt = found[i + 1].start() if i + 1 < len(found) else len(x)
+            tag = m.group(0)
+            if lvl:
+                tag = re.sub(r'groupLevel="\d+"', f'groupLevel="{lvl}"', tag)
+            if ratio and m.group(1) == "rect":
+                tag = re.sub(r'ratio="\d+"', f'ratio="{ratio}"', tag) if "ratio=" in tag else tag[:-1] + f' ratio="{ratio}">'
+            edits.append((m.start(), m.end(), tag))
+            seg_end = nxt if m.group(1) != "container" else nxt
+            ri = re.compile(r"<hp:renderingInfo>.*?</hp:renderingInfo>", re.S).search(x, m.end(), seg_end)
+            if ri and (lvl or rot):
+                tx, ty = (e["abs"] if (lvl and m.group(1) != "container") else (0, 0))
+                sx, b, c, sy = 1, 0, 0, 1
+                if rot:
+                    sx, b, ptx, c, sy, pty = rot
+                    tx, ty = tx + ptx, ty + pty
+                pair = lambda a, bb, cc, d: (f'<hc:scaMatrix e1="{num(a)}" e2="{num(bb)}" e3="0" e4="{num(cc)}" e5="{num(d)}" e6="0"/>'
+                                             '<hc:rotMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/>')
+                body = (f'<hp:renderingInfo><hc:transMatrix e1="1" e2="0" e3="{num(tx)}" e4="0" e5="1" e6="{num(ty)}"/>'
+                        + pair(sx, b, c, sy) + pair(1, 0, 0, 1) * lvl + "</hp:renderingInfo>")
+                edits.append((ri.start(), ri.end(), body))
+            if m.group(1) == "container":
+                continue
+            if flip:
+                fl = re.compile(r"<hp:flip\b[^>]*/>").search(x, m.end(), nxt)
+                new_fl = f'<hp:flip horizontal="{flip[0]}" vertical="{flip[1]}"/>'
+                if fl:
+                    edits.append((fl.start(), fl.end(), new_fl))
+                else:
+                    cs = re.compile(r"<hp:curSz\b[^>]*/>").search(x, m.end(), nxt)
+                    if cs:
+                        edits.append((cs.end(), cs.end(), new_fl))
+            if arr:
+                ls = re.compile(r"<hp:lineShape\b[^>]*/>").search(x, m.end(), nxt)
+                if ls:
+                    a_start, a_end = arr
+                    t = ls.group(0)
+                    for key, val in (("headStyle", astyle(a_start, a_end != 0)), ("tailStyle", astyle(a_end, a_start != 0)),
+                                     ("headfill", "1" if a_end else "0"), ("tailfill", "1" if a_start else "0")):
+                        t = re.sub(key + r'="[^"]*"', f'{key}="{val}"', t) if key + "=" in t else t.replace("/>", f' {key}="{val}"/>')
+                    edits.append((ls.start(), ls.end(), t))
+            if bmp:
+                # 그림 무늬(표 74): 개체 크기에 맞춰 늘린 그림 채우기, 그림 효과 0 실제·1 회색·2 흑백
+                eff = {1: "GRAY_SCALE", 2: "BLACK_WHITE"}.get(bmp.get("effect"), "REAL_PIC")
+                g = (f'<hc:fillBrush><hc:imgBrush mode="TOTAL"><hc:img binaryItemIDRef="image{bmp["bin"]}" bright="0"'
+                     f' contrast="0" effect="{eff}" alpha="0"/></hc:imgBrush></hc:fillBrush>')
+                fb = re.compile(r"<hc:fillBrush>.*?</hc:fillBrush>", re.S).search(x, m.end(), nxt)
+                if fb:
+                    edits.append((fb.start(), fb.end(), g))
+                else:
+                    ls = re.compile(r"<hp:lineShape\b[^>]*/>").search(x, m.end(), nxt)
+                    if ls:
+                        edits.append((ls.end(), ls.end(), g))
+                grad = None
+            if grad:
+                fb = re.compile(r"<hc:fillBrush>.*?</hc:fillBrush>", re.S).search(x, m.end(), nxt)
+                if fb:
+                    gt = {1: "LINEAR", 2: "RADIAL", 3: "CONICAL", 4: "SQUARE"}.get(grad["type"], "LINEAR")
+                    g = (f'<hc:fillBrush><hc:gradation type="{gt}" angle="{grad["angle"]}" centerX="{grad["cx"]}" centerY="{grad["cy"]}"'
+                         f' step="{grad["step"] or 255}" colorNum="2" stepCenter="50" alpha="0"><hc:color value="{col(grad["from"])}"/>'
+                         f'<hc:color value="{col(grad["to"])}"/></hc:gradation></hc:fillBrush>')
+                    edits.append((fb.start(), fb.end(), g))
+            k[0] += 1
+        if not edits:
+            return x
+        edits.sort()
+        out, last = [], 0
+        for a, bb, t in edits:
+            if a < last:
+                continue
+            out.append(x[last:a]); out.append(t); last = bb
+        out.append(x[last:])
+        return "".join(out)
+    _rewrite_parts(dst, fn, names_re=r"Contents/section0\.xml")
     return k[0]

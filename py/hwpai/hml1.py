@@ -16,7 +16,7 @@ import html as _html
 import re
 from xml.sax.saxutils import escape as _esc
 
-_VOID = {"PSTYLE", "BOX", "TR", "MARGIN", "DATA", "DRAWHEADER", "DRAWROTATION", "TAB", "INFORMATION", "BORDER",
+_VOID = {"PSTYLE", "BOX", "TR", "MARGIN", "DATA", "DRAWHEADER", "DRAWROTATION", "DRAWGRADATION", "DRAWBITMAP", "TAB", "INFORMATION", "BORDER",
          "PAPERMARGIN", "BACKGROUND", "FONTID", "LINEBREAK", "BR"}
 _LANG = (("KORFONT", "Hangul"), ("ENGFONT", "Latin"), ("HANJAFONT", "Hanja"), ("JAPANFONT", "Japanese"),
          ("ETCFONT", "Other"), ("SPECIALFONT", "Symbol"), ("USERFONT", "User"))
@@ -129,6 +129,7 @@ class _Conv:
         self.n_lost = 0
         self.n_draw = 0
         self.n_approx = 0      # 자리·크기(와 안의 글)만 옮기고 모양은 사각형 테두리로 둔 개체 수
+        self.extras = []       # 그리기 개체마다(문서 차례) 변환 뒤 HWPX 에 덧입힐 값 — postfix._fix_hml1_shapes
 
     # ---- 모양 표
     def cshape(self, size=1000, ratio=100, space=0, color=0, fid=None):
@@ -236,7 +237,8 @@ class _Conv:
                     # 글상자 안 글은 도형 안(DRAWTEXT)으로 옮겼으므로 뒤에 덧붙이지 않는다(캡션만 남김)
                     return shape, caps
             elif data and _is_pic(data[0].a):
-                pic = self.picture(data[0].a)
+                dump = c.find("IMAGEDUMP") or next(iter(_collect(c, "IMAGEDUMP")), None)
+                pic = self.picture(data[0].a, _hexbytes(dump.text()) if dump is not None else None)
                 if pic:
                     return pic, caps
             if not draws and data and _int(data[0].a.get("WIDTH")) > 0 and _int(data[0].a.get("HEIGHT")) > 0:
@@ -244,47 +246,263 @@ class _Conv:
                 ci = _N("DRAWCOMMONINFO", {"WIDTH": data[0].a["WIDTH"], "HEIGHT": data[0].a["HEIGHT"], "LINECOLOR": "8421504", "FACECOLOR": str(0x10000000)})
                 self.n_approx += 1
                 self.n_pic_miss += 1
+                self.extras.append({"level": 0, "tag": "rect", "abs": (0, 0)})
                 return self._one(data[0].a, _N("DRAWPICTURE", {}), ci, True), caps
             if data or draws:
                 self.n_lost += 1
             return "", after
         return self.table(cells, box[0] if box else None), after
 
-    # ---- 그리기 개체(글상자·선) — HWP 3.0 그림 정보(표 44)·그리기 공통 헤더(표 68·69)와 같은 값이다.
-    # 엔진의 3.0 판독기가 한글 2024 정답지로 맞춘 규칙을 그대로 따른다(parser/hwp3: 기준 위치·피함·정렬·선 없음 표식).
-    def drawing(self, data: _N, draw: _N) -> str:
-        """글상자·선은 그대로 옮긴다. 그 밖의 개체(사각형·타원·다각형 …)와 묶음 안 개체는 하나씩 자리·크기·안의 글을
-        사각형으로 옮기고(n_approx) 검증서가 「모양 확인 필요」로 알린다 — HWPML 1.x 의 이 개체들은 공개 규격·실물이 없다."""
-        skip = ("DRAWHEADER", "DRAWCOMMONINFO", "DRAWROTATION")
+    # ---- 그리기 개체 — HWP 3.0 그리기 개체(표 68~79)를 SGML 로 적은 것이다. 요소·속성 이름은 한컴 HML 1.x 필터
+    # (EtcDocGroup.DFT)의 쓰기 서식 그대로: <DRAWOBJECT><DRAWHEADER …><DRAW종류 …><DRAWCOMMONINFO POSX POSY WIDTH HEIGHT
+    # ABSX ABSY … SLINEKIND MLINEKIND ELINDKIND LINECOLOR LINETHICK FACECOLOR TILEKIND TILECOLOR LEFTMARGIN RIGHTMARGIN
+    # ROUNDEDGE PANEDGE ETC LINKINFO>[DRAWROTATION·DRAWGRADATION·DRAWBITMAP]</DRAWCOMMONINFO>[<DUMPCODE SIZE=n>16진</DUMPCODE>]
+    # </DRAW종류></DRAWOBJECT>. 다각형·곡선의 점은 DUMPCODE 에 (x int32, y int32) 차례(곡선2 는 뒤에 점마다 1바이트).
+    # 단위는 hunit(1/1800인치) → HWPUNIT ×4. 기본 속성의 뜻은 엔진 3.0 판독기(parser/hwp3/drawing)와 같게 옮긴다.
+    _KINDS = {"DRAWQUADRANGLE": "RECTANGLE", "DRAWRECT": "RECTANGLE", "DRAWTEXTBOX": "RECTANGLE",
+              "DRAWELLIPSE": "ELLIPSE", "DRAWELLIPSE2": "ELLIPSE", "DRAWARC": "ARC", "DRAWARC2": "ARC",
+              "DRAWPOLYGON": "POLYGON", "DRAWCURVE": "CURVE", "DRAWCURVE2": "CURVE", "DRAWLINE": "LINE",
+              "DRAWCONTAINER": "CONTAINER"}
+    _SKIP = ("DRAWHEADER", "DRAWCOMMONINFO", "DRAWROTATION", "DRAWGRADATION", "DRAWBITMAP", "DRAWBITMAPDUMP", "DUMPCODE")
 
-        def leaves(n):
-            out = []
-            for k in n.kids:
-                if isinstance(k, _N) and k.name.startswith("DRAW") and k.name not in skip:
-                    inner = leaves(k) if k.name not in ("DRAWTEXTBOX", "DRAWLINE") else []
-                    out.extend(inner if inner else [k])
-            return out
-        kinds = leaves(draw)
+    def drawing(self, data: _N, draw: _N) -> str:
+        """그리기 개체 하나(묶음이면 그 안 개체까지)를 2.9 도형으로 옮긴다. 모르는 개체는 자리·크기·안의 글을
+        사각형으로 두고(n_approx) 검증서가 「모양 확인 필요」로 알린다."""
+        bodies = [k for k in draw.kids if isinstance(k, _N) and k.name.startswith("DRAW") and k.name not in self._SKIP]
+        if not bodies:
+            return ""
+        self._approx_here = False
         out = []
-        any_approx = False
-        for body in kinds:
-            ci = body.find("DRAWCOMMONINFO") or draw.find("DRAWCOMMONINFO")
-            if ci is None:
-                if _int(data.a.get("WIDTH")) > 0 and _int(data.a.get("HEIGHT")) > 0:
-                    ci = _N("DRAWCOMMONINFO", {"WIDTH": data.a["WIDTH"], "HEIGHT": data.a["HEIGHT"]})
-                else:
-                    return ""                           # 크기를 알 수 없음 — 옮기지 못함(검증서가 알림)
-            approx = body.name not in ("DRAWTEXTBOX", "DRAWLINE") or len(kinds) > 1
-            any_approx = any_approx or approx
-            out.append(self._one(data.a, body, ci, approx))
-        if any_approx:
+        for body in bodies:
+            x = self._shape(data.a, body, 0, draw)
+            if x is None:
+                return ""
+            out.append(x)
+        if self._approx_here:
             self.n_approx += 1                          # 개체 묶음(CTRLCODE) 하나에 한 번 센다
         return "".join(out)
 
+    def _geom(self, body: _N, data_a: dict | None, holder: _N | None = None):
+        ci = body.find("DRAWCOMMONINFO")
+        if ci is None and holder is not None:
+            ci = holder.find("DRAWCOMMONINFO")          # 기본 정보를 개체 바깥(DRAWOBJECT 바로 아래)에 둔 꼴
+        a = ci.a if ci is not None else {}
+        w, h = _int(a.get("WIDTH")), _int(a.get("HEIGHT"))
+        if (w <= 0 and h <= 0) and data_a is not None:
+            w, h = _int(data_a.get("WIDTH")), _int(data_a.get("HEIGHT"))
+        if w <= 0 and h <= 0:
+            return None
+        return ci, a, max(w, 0) * 4, max(h, 0) * 4
+
+    def _shape(self, data_a: dict, body: _N, level: int, parent):
+        """도형 하나 → 2.9 XML. level 0 은 글 안 개체(SHAPEOBJECT 를 붙임), 1 이상은 묶음 안 개체."""
+        g = self._geom(body, data_a if level == 0 else None, parent if level == 0 else None)
+        if g is None:
+            return None if level == 0 else ""
+        ci, ca, w, h = g
+        kind = self._KINDS.get(body.name)
+        # 엔진 HML 판독기가 받지 않는 값(묶음 안 자리·회전·그러데이션·화살표)은 변환 뒤 HWPX 에 덧입힌다(postfix)
+        part = lambda n: (ci.find(n) if ci is not None else None) or body.find(n)
+        ex = {"level": level, "tag": "container" if kind == "CONTAINER" else None,
+              "abs": (_int(ca.get("ABSX")) * 4, _int(ca.get("ABSY", ca.get("ASBY"))) * 4), "w": w, "h": h}
+        # 회전·기울임(표 70 평행사변형 세 점, 개체 기준 hunit): 한글이 HWP 3.0 을 옮길 때와 같이(실측) 모양의 점을
+        # 평행사변형으로 옮겨 굳히고(행렬은 단위), 크기는 옮긴 모양의 테두리 상자로 둔다.
+        # 단위 상자의 (u, v) → P0 + u·(P1 − P0) + v·(P2 − P1)
+        W0, H0 = w / 4, h / 4
+        T = lambda u, v: (int(round(u * w)), int(round(v * h)))
+        shift = (0, 0)
+        # 보통 호(종류 4)는 회전 정보가 있어도 한글이 평행사변형을 쓰지 않는다(실측: 단위·기울임 모두 같은 기하) —
+        # HWP 3.0 에서 돌린 호는 「변형된 호(종류 9)」가 되므로, 종류 4 에서는 회전을 읽지 않는다
+        rot = part("DRAWROTATION") if body.name != "DRAWARC" else None
+        if rot is not None and w > 0 and h > 0:
+            pp = [_int(rot.a.get(f"PARALL{i}")) for i in range(1, 7)]
+            if any(pp):
+                p0, p1, p2 = (pp[0], pp[1]), (pp[2], pp[3]), (pp[4], pp[5])
+                p3 = (p0[0] + p2[0] - p1[0], p0[1] + p2[1] - p1[1])
+                xs, ys = [q[0] for q in (p0, p1, p2, p3)], [q[1] for q in (p0, p1, p2, p3)]
+                mx, my = min(xs), min(ys)
+                T = lambda u, v: (int(round((p0[0] + u * (p1[0] - p0[0]) + v * (p2[0] - p1[0]) - mx) * 4)),
+                                  int(round((p0[1] + u * (p1[1] - p0[1]) + v * (p2[1] - p1[1]) - my) * 4)))
+                w, h = (max(xs) - mx) * 4, (max(ys) - my) * 4
+                shift = (mx * 4, my * 4)
+        ex["abs"] = (ex["abs"][0] + shift[0], ex["abs"][1] + shift[1])
+        ex["w"], ex["h"] = w, h
+        gr = part("DRAWGRADATION")
+        if gr is not None:
+            ex["grad"] = {"from": _int(gr.a.get("FROMCOLOR")) & 0xFFFFFF, "to": _int(gr.a.get("TOCOLOR")) & 0xFFFFFF,
+                          "type": _int(gr.a.get("STYLE")), "angle": _int(gr.a.get("ANGLE")),
+                          "cx": _int(gr.a.get("CENTERX", gr.a.get("CETERX"))), "cy": _int(gr.a.get("CENTERY")),
+                          "step": _int(gr.a.get("FRAME"))}
+        a_start = _int(ca.get("ELINEKIND", ca.get("ELINDKIND"))) & 0x3F
+        a_end = _int(ca.get("MLINEKIND")) & 0x3F
+        if a_start or a_end:
+            ex["arrow"] = (a_start, a_end)
+        bm = part("DRAWBITMAP")
+        if bm is not None:
+            # 그림 무늬 채우기(표 74 비트맵 패턴): 그림 = <DRAWBITMAPDUMP> 16진(파일 바이트 또는 3.0 추가 정보 블록 꼴),
+            # 없으면 NAME 으로 문서 끝 추가 정보·옆 파일을 찾는다. 엔진 HML 판독기는 그림 채우기를 받지 않으므로
+            # 그림은 BINDATA 로만 넣고 채우기(imgBrush)는 변환 뒤 HWPX 에 덧입힌다(postfix).
+            from .hml1pic import from_bytes
+            dd = part("DRAWBITMAPDUMP") or bm.find("DRAWBITMAPDUMP")      # DRAWBITMAP 은 빈 요소(덤프는 옆에 온다)
+            got = from_bytes(_hexbytes(dd.text())) if dd is not None else None
+            nm = (bm.a.get("NAME") or "").strip()
+            if got is None and nm and self.pics is not None:
+                got = self.pics.get({"NAME": nm})
+            if got:
+                self.bins.append((got[0], got[1]))
+                ex["bitmap"] = {"bin": len(self.bins), "effect": _int(bm.a.get("TYPE")) & 3}
+            else:
+                self._approx_here = True                # 그림을 찾지 못함(검증서가 알림)
+        self._cur_ex = ex
+        self.extras.append(ex)
+        if kind is None:
+            self._approx_here = True                    # 모르는 개체
+        if level == 0:
+            so, comp = self._frame(data_a, w, h)
+        else:
+            so = ""
+            comp = (f'<SHAPECOMPONENT GroupLevel="{level}" HorzFlip="false" InstID="{2000 + self.n_draw}" OriHeight="{h}" OriWidth="{w}"'
+                    f' VertFlip="false" XPos="{0 if kind == "CONTAINER" else ex["abs"][0]}" YPos="{0 if kind == "CONTAINER" else ex["abs"][1]}">'
+                    f'<ROTATIONINFO Angle="0" CenterX="{w // 2}" CenterY="{h // 2}"/><RENDERINGINFO>'
+                    + "".join(f'<{m} E1="1.00000" E2="0.00000" E3="0.00000" E4="0.00000" E5="1.00000" E6="0.00000"/>'
+                              for m in ("TRANSMATRIX", "SCAMATRIX", "ROTMATRIX"))
+                    + '</RENDERINGINFO></SHAPECOMPONENT>')
+            self.n_draw += 1
+        comp = comp.replace("<SHAPECOMPONENT ", f'<SHAPECOMPONENT CurHeight="{h}" CurWidth="{w}" ', 1)
+        if kind == "CONTAINER":
+            kids = [k for k in body.kids if isinstance(k, _N) and k.name.startswith("DRAW") and k.name not in self._SKIP]
+            inner = "".join(self._shape(data_a, k, level + 1, body) or "" for k in kids)
+            return f"<CONTAINER>{so}{comp}{inner}</CONTAINER>"
+        line, fill = self._line_fill(ca, body.name)
+        if ex.get("bitmap"):
+            # 그림 무늬: 2.9 꼴에도 IMAGEBRUSH 로 적어 둔다(엔진은 읽지 않고 postfix 가 imgBrush 를 덧입힌다 —
+            # 검증기의 원본 쪽 판독기가 사각형 그림 채우기를 그림 1개로 세는 것과 변환본 쪽을 맞춘다)
+            eff = {1: "GrayScale", 2: "BlackWhite"}.get(ex["bitmap"]["effect"], "RealPic")
+            ib = (f'<IMAGEBRUSH Mode="Total"><IMAGE Alpha="0" BinItem="{ex["bitmap"]["bin"]}" Bright="0" Contrast="0"'
+                  f' Effect="{eff}"/></IMAGEBRUSH>')
+            fill = fill.replace("</FILLBRUSH>", ib + "</FILLBRUSH>") if fill else f"<FILLBRUSH>{ib}</FILLBRUSH>"
+        etc = self._opts(ca)
+        text = ""
+        if kind in ("RECTANGLE", None) or body.find("P") is not None:
+            inner = self.paras(body) if (body.name == "DRAWTEXTBOX" or body.find("P") is not None) else ""
+            if inner or body.name == "DRAWTEXTBOX":
+                lm = _int(ca.get("LEFTMARGIN")) * 4
+                tm = _int(ca.get("RIGHTMARGIN")) * 4            # 표 69: 글상자 여백 [가로, 세로]
+                va = "Center" if etc & 16 else "Top"
+                text = (f'<DRAWTEXT Editable="false" LastWidth="{w}"><TEXTMARGIN Bottom="{tm}" Left="{lm}" Right="{lm}" Top="{tm}"/>'
+                        f'<PARALIST LineWrap="Break" LinkListID="0" LinkListIDNext="0" TextDirection="0" VertAlign="{va}">'
+                        f'{inner or self.paras(_N("X", {}))}</PARALIST></DRAWTEXT>')
+        dobj = f"<DRAWINGOBJECT>{comp}{line}{fill}{text}</DRAWINGOBJECT>"
+        ex["tag"] = {"LINE": "line", "ELLIPSE": "ellipse", "ARC": "arc", "POLYGON": "polygon", "CURVE": "curve"}.get(kind, "rect")
+        if kind == "LINE":
+            info = _int(body.a.get("LINEINFO", body.a.get("FLIP", 0)))
+            fx, fy = info & 1, (info >> 1) & 1
+            (sx, sy), (endx, endy) = T(fx, fy), T(1 - fx, 1 - fy)
+            return (f'<LINE EndX="{endx}" EndY="{endy}" IsReverseHV="false" StartX="{sx}" StartY="{sy}">{so}'
+                    f'<DRAWINGOBJECT>{comp}{line}</DRAWINGOBJECT></LINE>')
+        if kind == "ELLIPSE":
+            # 한글이 HWP 3.0 타원을 HWPX 로 옮긴 값과 같게: 제1축 = 위 끝(w/2, 0), 제2축 = 오른쪽 끝(w, h/2).
+            # 변형된 타원(종류 8)의 자르기 점(SX SY EX EY)은 한글도 쓰지 않는다(실측: 자르기 점이 다른 두 파일이
+            # 같은 온 타원·HasArcProperty 0 으로 옮겨짐) — 같은 온 타원으로 둔다
+            (cx, cy), (a1x, a1y), (a2x, a2y) = T(.5, .5), T(.5, 0), T(1, .5)
+            return (f'<ELLIPSE ArcType="Normal" Axis1X="{a1x}" Axis1Y="{a1y}" Axis2X="{a2x}" Axis2Y="{a2y}" CenterX="{cx}"'
+                    f' CenterY="{cy}" End1X="0" End1Y="0" End2X="0" End2Y="0" HasArcProperty="false" IntervalDirty="false"'
+                    f' Start1X="0" Start1Y="0" Start2X="0" Start2Y="0">{so}{dobj}</ELLIPSE>')
+        if kind == "ARC":
+            # 한글이 HWP 3.0 호(표 75)를 HWPX 로 옮긴 값 그대로(호 정보 0~3·부채꼴 변형 실측, 2026-12-03):
+            # 기하는 늘 중심 (0,0)·제1축 (0,h)·제2축 (w,0), 호 정보 bit0·bit1 은 좌우·상하 뒤집기(flip)로 둔다
+            info = _int(body.a.get("ARCINFO"))
+            if info & 3:
+                ex["flip"] = (info & 1, (info >> 1) & 1)
+            (cx, cy), (a1x, a1y), (a2x, a2y) = T(0, 0), T(0, 1), T(1, 0)
+            if body.name == "DRAWARC2":
+                # 변형된 호(종류 9, 실측 2026-12-03): 평행사변형 P0·P1·P2 에서 제1축 = P0, 제2축 = P2,
+                # 중심 = P0 + P2 − P1 (단위 상자로는 제1축 T(0,0)·제2축 T(1,1)·중심 T(0,1)), 뒤집기 없음, 세부 정보는 안 씀
+                ex.pop("flip", None)
+                (cx, cy), (a1x, a1y), (a2x, a2y) = T(0, 1), T(0, 0), T(1, 1)
+            typ = "Pie" if etc & 2 else "Normal"
+            return (f'<ARC Axis1X="{a1x}" Axis1Y="{a1y}" Axis2X="{a2x}" Axis2Y="{a2y}" CenterX="{cx}" CenterY="{cy}" Type="{typ}">'
+                    f'{so}{dobj}</ARC>')
+        if kind in ("POLYGON", "CURVE"):
+            n = _int(body.a.get("POINTNUM"))
+            dc = body.find("DUMPCODE")
+            raw = _hexbytes(dc.text()) if dc is not None else b""
+            import struct
+            n = min(n if n > 0 else len(raw) // 8, len(raw) // 8)
+            pts = [struct.unpack_from("<ii", raw, 8 * i) for i in range(n)]
+            pts = [T(x / W0 if W0 else 0, y / H0 if H0 else 0) for x, y in pts]
+            if len(pts) < 2:
+                self._approx_here = True
+                kind = None
+                ex["tag"] = "rect"
+            elif kind == "POLYGON":
+                return "<POLYGON>" + so + dobj + "".join(f'<POINT X="{x}" Y="{y}"/>' for x, y in pts) + "</POLYGON>"
+            else:
+                types = raw[8 * n: 9 * n] if body.name == "DRAWCURVE2" else b""
+                segs = []
+                for i in range(len(pts) - 1):
+                    t = "Line" if (types and i < len(types) and types[i] == 0) else "Curve"
+                    segs.append(f'<SEGMENT Type="{t}" X1="{pts[i][0]}" X2="{pts[i + 1][0]}" Y1="{pts[i][1]}" Y2="{pts[i + 1][1]}"/>')
+                return "<CURVE>" + so + dobj + "".join(segs) + "</CURVE>"
+        ratio = 50 if etc & 4 else (10 if etc & 1 else 0)      # 엔진 3.0 판독기: 반원 모서리 50%, 둥근 모서리 10%
+        if ratio:
+            ex["ratio"] = ratio                         # 엔진 HML 판독기가 Ratio 를 받지 않아 HWPX 에 덧입힌다
+        if kind is None:
+            line = line or '<LINESHAPE Alpha="0" EndCap="Flat" Style="Solid" Width="12" Color="8421504"/>'
+            dobj = f"<DRAWINGOBJECT>{comp}{line}{fill}{text}</DRAWINGOBJECT>"
+        c4 = [T(0, 0), T(1, 0), T(1, 1), T(0, 1)]
+        xy = " ".join(f'X{i}="{c[0]}"' for i, c in enumerate(c4)) + " " + " ".join(f'Y{i}="{c[1]}"' for i, c in enumerate(c4))
+        return f'<RECTANGLE Ratio="{ratio}" {xy}>{so}{dobj}</RECTANGLE>'
+
+    @staticmethod
+    def _opts(ca: dict) -> int:
+        """기타 옵션(표 69). 한컴 필터 판독기와 같이: ETC 가 있으면 그 값 전체, 없으면 낱개 표식으로 비트를 세운다
+        (ROUNDEDGE 0 · PANEDGE 1 · HALFCIRCLEEDGE 2 · AUTOSIZEBITMAP 3 · VERALIGN 4)."""
+        etc = _int(ca.get("ETC"))
+        if etc:
+            return etc & 0xFFFFFFFF
+        o = 0
+        for bit, k in enumerate(("ROUNDEDGE", "PANEDGE", "HALFCIRCLEEDGE", "AUTOSIZEBITMAP")):
+            if _int(ca.get(k)):
+                o |= 1 << bit
+        if _int(ca.get("VERALIGN")):
+            o |= 0x10
+        return o
+
+    def _line_fill(self, ca: dict, name: str):
+        """기본 속성 → LINESHAPE·FILLBRUSH. 속성 뜻은 한컴 필터 판독기의 차례(SLINEKIND = 선 종류, MLINEKIND = 끝 화살표,
+        ELINEKIND = 시작 화살표, …)이고, 값을 옮기는 규칙은 엔진 3.0 판독기(shape_mapping)와 같다:
+        선 색 0x10000000 = 선 없음, 사각형의 면 색 0x10000000(무늬·그러데이션 없음) = 채우기 없음,
+        그 밖에 무색 표식(상위 바이트)이고 RGB 0 이면 흰 면, 선 종류 0 인데 굵기가 있으면 실선, 2 는 HWP5 3."""
+        lc = _int(ca.get("LINECOLOR")) & 0xFFFFFFFF
+        fc = _int(ca.get("FACECOLOR")) & 0xFFFFFFFF
+        lw = _int(ca.get("LINETHICK", ca.get("LINEWIDTH")), 0) * 4
+        raw = _int(ca.get("SLINEKIND")) & 0x3F
+        code = 1 if (raw == 0 and lw > 0) else (3 if raw == 2 else raw)
+        names = {0: "None", 1: "Solid", 2: "Dot", 3: "Dash", 4: "DashDot", 5: "DashDotDot", 6: "LongDash", 7: "Circle",
+                 8: "DoubleSlim", 9: "SlimThick", 10: "ThickSlim", 11: "SlimThickSlim"}
+        if lc == 0x10000000:
+            line = ""
+        else:
+            line = f'<LINESHAPE Alpha="0" EndCap="Flat" Style="{names.get(code, "Solid")}" Width="{lw}" Color="{lc & 0xFFFFFF}"/>'
+        tile = _int(ca.get("TILEKIND"))
+        grad = self._cur_ex.get("grad") if getattr(self, "_cur_ex", None) else None
+        if name != "DRAWTEXTBOX" and fc == 0x10000000 and tile == 0 and not grad:
+            fill = ""        # 무색 표식(채우기 없음): 한글이 HWP 3.0 사각형·타원·호를 옮긴 결과에 면이 없다(실측). 글상자는 흰 면
+        else:
+            rgb = fc & 0xFFFFFF
+            rgb = 0xFFFFFF if (fc >> 24) and rgb == 0 else rgb
+            fill = f'<FILLBRUSH><WINDOWBRUSH Alpha="0" FaceColor="{rgb}" HatchColor="0"/></FILLBRUSH>'
+        return line, fill
+
     # ---- 그림
-    def picture(self, a: dict) -> str:
-        """그림 자료를 찾으면 HWPML 2.9 PICTURE 로 넣는다. 못 찾으면 빈 문자열(부르는 쪽이 자리만 둔다)."""
-        got = self.pics.get(a) if self.pics is not None else None
+    def picture(self, a: dict, dump: bytes | None = None) -> str:
+        """그림 자료를 찾으면 HWPML 2.9 PICTURE 로 넣는다. 못 찾으면 빈 문자열(부르는 쪽이 자리만 둔다).
+        dump: 개체 안 <IMAGEDUMP SIZE=n>16진</IMAGEDUMP> — 한컴 HML 1.x 필터가 포함 그림(TYPE=2)을 적는 꼴."""
+        from .hml1pic import from_bytes
+        got = from_bytes(dump, a) if dump else None
+        if got is None and self.pics is not None:
+            got = self.pics.get(a)
         if not got:
             return ""
         k, b, px, _where = got
@@ -493,6 +711,12 @@ def _collect(n: _N, name: str):
     return out
 
 
+def _hexbytes(t: str) -> bytes:
+    """16진 덤프 글(빈칸·줄바꿈 섞임) → 바이트. 한컴 필터와 같이 16진 숫자가 아닌 글자는 건너뛴다."""
+    h = re.sub(r"[^0-9A-Fa-f]", "", t or "")
+    return bytes.fromhex(h[: len(h) // 2 * 2])
+
+
 def _wrap_char(x: str) -> str:
     """TEXT 안의 글은 <CHAR> 로 감싸고, 개체·탭·줄바꿈은 그대로 둔다."""
     parts = re.split(r"(<TAB/>|<LINEBREAK/>)", x)
@@ -511,4 +735,5 @@ def to_hml29(data: bytes, src: str | None = None) -> tuple[bytes, int]:
     xml = conv.convert()
     to_hml29.last_approx = conv.n_approx        # 자리·크기만 옮긴 개체 수(같은 스레드에서 바로 읽는다)
     to_hml29.last_pics = (conv.n_pic, conv.n_pic_miss, list(pics.misses))
+    to_hml29.last_extras = conv.extras
     return xml.encode("utf-8"), conv.n_lost

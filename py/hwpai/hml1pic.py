@@ -242,6 +242,23 @@ class Pictures:
         return k, b, pixel_size(b, k), where
 
 
+def from_bytes(b: bytes, a: dict | None = None):
+    """개체 안에 바로 든 그림 바이트(IMAGEDUMP) → (꼴, 바이트, 점 크기, "문서 안") 또는 None.
+    파일 바이트 그대로가 보통이고, HWP 3.0 추가 정보 블록 꼴(이름 16 + 예약 16 + 그림)도 받는다."""
+    if not b:
+        return None
+    img = b if kind(b) else (b[32:] if len(b) > 32 and kind(b[32:]) else None)
+    if img is None:
+        return None
+    k = kind(img)
+    if k == "pcx":
+        img = pcx_to_bmp(img)
+        if img is None:
+            return None
+        k = "bmp"
+    return k, img, pixel_size(img, k), "문서 안"
+
+
 def is_picture_data(a: dict) -> bool:
     """CTRLCODE 안 DATA 가 그리기(TYPE 3)가 아닌 그림인가."""
     t = str(a.get("TYPE", "")).strip()
