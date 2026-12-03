@@ -30,6 +30,46 @@ def _clean(v) -> str:
     return re.sub(r"[\x00-\x1f]", "", v).strip()
 
 
+def _read_old_meta(path: str) -> dict:
+    """옛 한글(2.x·3.0)의 문서 요약(제목·주제·지은이·날짜·키워드 2줄·기타 3줄, 줄마다 한글 56자)과
+    HML 의 DOCSUMMARY 를 읽는다. 1.x 와 요약이 없는 문서는 빈 값."""
+    out: dict = {}
+    with open(path, "rb") as f:
+        data = f.read(4 * 1024 * 1024)
+    head = data[:4096].lstrip(b"\xef\xbb\xbf \t\r\n")
+    if head.startswith(b"<"):                          # HML(HWPML 1.x·2.x)
+        m = re.search(rb"<DOCSUMMARY\b.*?</DOCSUMMARY>", data, re.S | re.I)
+        if m:
+            enc = "utf-8"
+            em = re.search(rb'encoding="([^"]+)"', data[:200])
+            if em:
+                enc = em.group(1).decode("ascii", "ignore") or "utf-8"
+            try:
+                blk = m.group(0).decode(enc, "ignore")
+            except LookupError:
+                blk = m.group(0).decode("utf-8", "ignore")
+            for tag, name in (("TITLE", "제목"), ("SUBJECT", "주제"), ("AUTHOR", "작성자"), ("KEYWORDS", "키워드"), ("COMMENTS", "설명")):
+                t = re.search(r"<%s\b[^>]*>(.*?)</%s>" % (tag, tag), blk, re.S | re.I)
+                if t:
+                    v = _clean(re.sub(r"<[^>]+>", "", t.group(1)).replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
+                    if v:
+                        out[name] = v
+        return out
+    from . import hwp3
+    if data.startswith(hwp3.V1_PREFIX) or not hwp3.is_hwp3(path):
+        return out
+    base = hwp3.ID_LEN + hwp3.INFO_LEN
+    raw = data[base:base + hwp3.SUMMARY_LEN]
+    if len(raw) < hwp3.SUMMARY_LEN:
+        return out
+    ln = [_clean(hwp3.hstr(raw[i * 112:(i + 1) * 112])) for i in range(9)]
+    for name, v in (("제목", ln[0]), ("주제", ln[1]), ("작성자", ln[2]), ("키워드", " ".join(x for x in ln[4:6] if x)),
+                    ("설명", " ".join(x for x in ln[6:9] if x)), ("작성 시각", ln[3])):
+        if v:
+            out[name] = v
+    return out
+
+
 def read_meta(path: str) -> dict:
     """{필드: 값} (값이 있는 것만, 시각은 문자열)."""
     out: dict = {}
@@ -54,6 +94,9 @@ def read_meta(path: str) -> dict:
                         out["_본문 미리보기 글자수"] = str(len(pv))
         else:
             import olefile
+            if not olefile.isOleFile(path):            # 옛 형식(1.x·2.x·3.0)·HML — OLE 요약 정보가 없다. 문서 요약 자리를 직접 읽는다
+                out.update(_read_old_meta(path))
+                return out
             o = olefile.OleFileIO(path)
             try:
                 if o.exists("\x05HwpSummaryInformation"):
